@@ -1,0 +1,121 @@
+{
+  "manifestVersion": 2,
+  "id": "remote-time",
+  "name": "Remote Server Time",
+  "version": "0.1.0",
+  "license": "MIT",
+  "author": {
+    "name": "mryaohaha",
+    "url": "https://github.com/mryaohaha"
+  },
+  "repository": "https://github.com/mryaohaha/orca-plugin-remote-time",
+  "description": "Displays the current time and timezone of the remote server hosting the active Orca workspace in the desktop status bar.",
+  "engines": {
+    "orca": ">=1.4.300"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "capabilities": [
+    { "kind": "workspace:read" },
+    { "kind": "settings:own" },
+    { "kind": "storage:own" }
+  ],
+  "contributes": {
+    "statusBarItems": [
+      {
+        "id": "remote-clock",
+        "text": "--:--",
+        "icon": "globe",
+        "tone": "neutral",
+        "tooltip": "Remote Server Time (click to refresh)",
+        "alignment": "right",
+        "command": "remote-time.refresh"
+      }
+    ],
+    "commands": [
+      {
+        "id": "remote-time.refresh",
+        "title": "Refresh Remote Server Time"
+      }
+    ],
+    "events": [
+      { "on": "workspace.changed" }
+    ],
+    "settings": [
+      {
+        "key": "hourFormat",
+        "title": "Hour Format",
+        "description": "Display time in 24-hour or 12-hour format.",
+        "type": "string",
+        "enum": ["24h", "12h"],
+        "enumLabels": ["24-hour (14:35)", "12-hour (2:35 PM)"],
+        "default": "24h"
+      },
+      {
+        "key": "showSeconds",
+        "title": "Show Seconds",
+        "description": "Include seconds in the status bar clock.",
+        "type": "boolean",
+        "default": false
+      },
+      {
+        "key": "showHostLabel",
+        "title": "Show Host Label",
+        "description": "Prefix the time with the active server's short name.",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "showTimezone",
+        "title": "Show Timezone",
+        "description": "Append the timezone abbreviation or UTC offset to the status bar text.",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "hideOnLocal",
+        "title": "Hide on Local Workspace",
+        "description": "Hide the status bar item when the active workspace runs on this machine.",
+        "type": "boolean",
+        "default": false
+      },
+      {
+        "key": "resyncIntervalMinutes",
+        "title": "Resync Interval (Minutes)",
+        "description": "How often to re-probe the active remote host for clock skew and timezone changes.",
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 1440,
+        "default": 10
+      },
+      {
+        "key": "sshTimeoutSeconds",
+        "title": "SSH Timeout (Seconds)",
+        "description": "Connection and probe timeout in seconds when querying a remote host over SSH.",
+        "type": "integer",
+        "minimum": 2,
+        "maximum": 30,
+        "default": 5
+      },
+      {
+        "key": "hostTimezones",
+        "title": "Host Timezone Overrides",
+        "description": "Optional per-host overrides, one hostIdOrName=IANA_or_UTC_offset entry per line (for example: my-host=America/Los_Angeles or runtime:prod=UTC+8).",
+        "type": "string",
+        "multiline": true,
+        "default": "",
+        "placeholder": "my-host=America/Los_Angeles"
+      },
+      {
+        "key": "hostSshMap",
+        "title": "Host SSH Target Map",
+        "description": "Optional SSH destinations for runtime or aliased hosts, one hostIdOrName=user@host entry per line (for example: runtime:prod=ubuntu@prod.example.com).",
+        "type": "string",
+        "multiline": true,
+        "default": "",
+        "placeholder": "runtime:prod=ubuntu@prod.example.com"
+      }
+    ]
+  }
+}

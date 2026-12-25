@@ -4,7 +4,14 @@ export type HourFormat = '24h' | '12h'
 export type ClockSource = 'local' | 'ssh' | 'terminal' | 'override' | 'cached'
 export type HostKind = 'local' | 'ssh' | 'runtime' | 'unknown'
 export type StatusBarTone = 'neutral' | 'accent' | 'success' | 'warning' | 'danger'
-export type StatusBarIcon = 'globe' | 'warning' | 'info' | 'refresh'
+export type StatusBarIcon =
+  | 'globe'
+  | 'cloud'
+  | 'calendar'
+  | 'terminal'
+  | 'warning'
+  | 'info'
+  | 'refresh'
 
 export interface PluginSettings {
   hourFormat: HourFormat
@@ -32,7 +39,13 @@ export const DEFAULT_SETTINGS: PluginSettings = {
   hostSshMap: ''
 }
 
+export const HOST_STATUS_BAR_ITEM_ID = 'remote-host'
 export const STATUS_BAR_ITEM_ID = 'remote-clock'
+export const TIMEZONE_STATUS_BAR_ITEM_ID = 'remote-timezone'
+export type StatusBarItemId =
+  | typeof HOST_STATUS_BAR_ITEM_ID
+  | typeof STATUS_BAR_ITEM_ID
+  | typeof TIMEZONE_STATUS_BAR_ITEM_ID
 export const REFRESH_COMMAND_ID = 'remote-time.refresh'
 export const STORAGE_CACHE_KEY = 'clockSnapshots.v1'
 
@@ -143,6 +156,10 @@ export interface StatusBarPatch {
   tone: StatusBarTone
   tooltip: string
   visible: boolean
+}
+
+export interface StatusBarItemPatch extends StatusBarPatch {
+  id: StatusBarItemId
 }
 
 export interface MappingEntry {

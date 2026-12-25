@@ -11,8 +11,8 @@ import type { CliJsonRunner, SshRunner } from './probe.ts'
 import { loadProfileState } from './profile-state.ts'
 import {
   findMappingEntry,
-  formatClockStatusBarPatch,
-  formatErrorStatusBarPatch,
+  formatClockStatusBarPatches,
+  formatErrorStatusBarPatches,
   formatUtcOffset,
   normalizeSettings,
   parseTimezoneSpec
@@ -20,7 +20,6 @@ import {
 import {
   DEFAULT_SETTINGS,
   REFRESH_COMMAND_ID,
-  STATUS_BAR_ITEM_ID,
   STORAGE_CACHE_KEY
 } from './types.ts'
 import type {
@@ -30,7 +29,8 @@ import type {
   ProbeResult,
   ProfileState,
   ResolvedHost,
-  StatusBarPatch,
+  StatusBarItemId,
+  StatusBarItemPatch,
   WorkspaceContext
 } from './types.ts'
 
@@ -160,7 +160,7 @@ export function createRemoteTimeController(deps?: WorkerDeps): RemoteTimeControl
   let activeSnapshot: ClockSnapshot | null = null
   let activeSnapshotIsCached = false
   let activeError: { kind: 'idle' | 'unconfigured' | 'error'; message: string } | null = null
-  let lastRenderedKey: string | null = null
+  const lastRenderedKeys = new Map<StatusBarItemId, string>()
   let lastLoggedHostId: string | null = null
   let activeSeq = 0
   let currentAbort: AbortController | null = null
@@ -176,16 +176,16 @@ export function createRemoteTimeController(deps?: WorkerDeps): RemoteTimeControl
     orcaApi?.log(message)
   }
 
-  async function applyPatch(patch: StatusBarPatch): Promise<void> {
+  async function applyPatch(patch: StatusBarItemPatch): Promise<void> {
     if (disposed || !orcaApi) return
     const key = JSON.stringify([patch.visible, patch.text, patch.icon, patch.tone, patch.tooltip])
-    if (key === lastRenderedKey) {
+    if (lastRenderedKeys.get(patch.id) === key) {
       return
     }
-    lastRenderedKey = key
+    lastRenderedKeys.set(patch.id, key)
     try {
       await orcaApi.host.call('statusBar.update', {
-        id: STATUS_BAR_ITEM_ID,
+        id: patch.id,
         text: patch.text,
         icon: patch.icon,
         tone: patch.tone,
@@ -193,25 +193,27 @@ export function createRemoteTimeController(deps?: WorkerDeps): RemoteTimeControl
         visible: patch.visible
       })
     } catch (err) {
-      if (lastRenderedKey === key) {
-        lastRenderedKey = null
+      if (lastRenderedKeys.get(patch.id) === key) {
+        lastRenderedKeys.delete(patch.id)
       }
-      log(`statusBar.update failed: ${err instanceof Error ? err.message : String(err)}`)
+      log(`statusBar.update (${patch.id}) failed: ${err instanceof Error ? err.message : String(err)}`)
     }
+  }
+
+  function applyPatches(patches: StatusBarItemPatch[]): void {
+    void Promise.all(patches.map((patch) => applyPatch(patch)))
   }
 
   function renderCurrent(): void {
     if (disposed || !orcaApi) return
     const currentNow = now()
     if (!activeHost) {
-      void applyPatch(
-        formatErrorStatusBarPatch(null, settings, 'No active workspace', 'idle')
-      )
+      applyPatches(formatErrorStatusBarPatches(null, settings, 'No active workspace', 'idle'))
       return
     }
     if (activeSnapshot) {
-      void applyPatch(
-        formatClockStatusBarPatch({
+      applyPatches(
+        formatClockStatusBarPatches({
           host: activeHost,
           snapshot: activeSnapshot,
           nowMs: currentNow,
@@ -223,7 +225,7 @@ export function createRemoteTimeController(deps?: WorkerDeps): RemoteTimeControl
       return
     }
     const err = activeError ?? { kind: 'idle' as const, message: 'Checking remote clock...' }
-    void applyPatch(formatErrorStatusBarPatch(activeHost, settings, err.message, err.kind))
+    applyPatches(formatErrorStatusBarPatches(activeHost, settings, err.message, err.kind))
   }
 
   function restartResyncTimer(): void {
@@ -601,7 +603,7 @@ export function createRemoteTimeController(deps?: WorkerDeps): RemoteTimeControl
       activeSnapshot = null
       activeSnapshotIsCached = false
       activeError = null
-      lastRenderedKey = null
+      lastRenderedKeys.clear()
       lastLoggedHostId = null
       hasReceivedContextEvent = false
       cachedSnapshots.clear()

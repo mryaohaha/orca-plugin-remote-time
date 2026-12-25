@@ -1,11 +1,16 @@
-import { DEFAULT_SETTINGS } from './types.ts'
+import {
+  DEFAULT_SETTINGS,
+  HOST_STATUS_BAR_ITEM_ID,
+  STATUS_BAR_ITEM_ID,
+  TIMEZONE_STATUS_BAR_ITEM_ID
+} from './types.ts'
 import type {
   ClockSnapshot,
   HourFormat,
   MappingEntry,
   PluginSettings,
   ResolvedHost,
-  StatusBarPatch
+  StatusBarItemPatch
 } from './types.ts'
 
 export const STATUS_BAR_TEXT_MAX = 64
@@ -21,6 +26,101 @@ const ENGLISH_WEEKDAY_TO_ZH: Record<string, string> = {
   Fri: '周五',
   Sat: '周六'
 }
+const IANA_ZH_CITY_MAP: Record<string, string> = {
+  // Americas
+  'America/New_York': '纽约',
+  'America/Los_Angeles': '洛杉矶',
+  'America/Chicago': '芝加哥',
+  'America/Denver': '丹佛',
+  'America/Phoenix': '凤凰城',
+  'America/Anchorage': '安克雷奇',
+  'Pacific/Honolulu': '檀香山',
+  'America/Toronto': '多伦多',
+  'America/Vancouver': '温哥华',
+  'America/Montreal': '蒙特利尔',
+  'America/Sao_Paulo': '圣保罗',
+  'America/Mexico_City': '墨西哥城',
+  'America/Argentina/Buenos_Aires': '布宜诺斯艾利斯',
+  'America/Bogota': '波哥大',
+  'America/Lima': '利马',
+  'America/Santiago': '圣地亚哥',
+  'America/Detroit': '底特律',
+  'America/Edmonton': '埃德蒙顿',
+  'America/Halifax': '哈利法克斯',
+  // Asia
+  'Asia/Shanghai': '上海',
+  'Asia/Chongqing': '重庆',
+  'Asia/Harbin': '哈尔滨',
+  'Asia/Urumqi': '乌鲁木齐',
+  'Asia/Hong_Kong': '香港',
+  'Asia/Macau': '澳门',
+  'Asia/Taipei': '台北',
+  'Asia/Tokyo': '东京',
+  'Asia/Seoul': '首尔',
+  'Asia/Singapore': '新加坡',
+  'Asia/Bangkok': '曼谷',
+  'Asia/Ho_Chi_Minh': '胡志明市',
+  'Asia/Jakarta': '雅加达',
+  'Asia/Manila': '马尼拉',
+  'Asia/Kuala_Lumpur': '吉隆坡',
+  'Asia/Kolkata': '加尔各答',
+  'Asia/Calcutta': '加尔各答',
+  'Asia/Dubai': '迪拜',
+  'Asia/Riyadh': '利雅得',
+  'Asia/Jerusalem': '耶路撒冷',
+  'Asia/Tehran': '德黑兰',
+  'Asia/Karachi': '卡拉奇',
+  'Asia/Dhaka': '达卡',
+  'Asia/Almaty': '阿拉木图',
+  'Asia/Tashkent': '塔什干',
+  'Asia/Vladivostok': '海参崴',
+  'Asia/Novosibirsk': '新西伯利亚',
+  'Asia/Yekaterinburg': '叶卡捷琳堡',
+  // Europe
+  'Europe/London': '伦敦',
+  'Europe/Dublin': '都柏林',
+  'Europe/Paris': '巴黎',
+  'Europe/Berlin': '柏林',
+  'Europe/Amsterdam': '阿姆斯特丹',
+  'Europe/Brussels': '布鲁塞尔',
+  'Europe/Zurich': '苏黎世',
+  'Europe/Vienna': '维也纳',
+  'Europe/Madrid': '马德里',
+  'Europe/Rome': '罗马',
+  'Europe/Stockholm': '斯德哥尔摩',
+  'Europe/Oslo': '奥斯陆',
+  'Europe/Copenhagen': '哥本哈根',
+  'Europe/Helsinki': '赫尔辛基',
+  'Europe/Warsaw': '华沙',
+  'Europe/Prague': '布拉格',
+  'Europe/Budapest': '布达佩斯',
+  'Europe/Athens': '雅典',
+  'Europe/Bucharest': '布加勒斯特',
+  'Europe/Istanbul': '伊斯坦布尔',
+  'Europe/Lisbon': '里斯本',
+  'Europe/Moscow': '莫斯科',
+  'Europe/Kyiv': '基辅',
+  'Europe/Kiev': '基辅',
+  // Oceania & Africa
+  'Australia/Sydney': '悉尼',
+  'Australia/Melbourne': '墨尔本',
+  'Australia/Brisbane': '布里斯班',
+  'Australia/Perth': '珀斯',
+  'Australia/Adelaide': '阿德莱德',
+  'Pacific/Auckland': '奥克兰',
+  'Africa/Cairo': '开罗',
+  'Africa/Johannesburg': '约翰内斯堡',
+  'Africa/Lagos': '拉各斯',
+  'Africa/Nairobi': '内罗毕',
+  'Africa/Casablanca': '卡萨布兰卡',
+  // Legacy aliases
+  'US/Eastern': '美东',
+  'US/Pacific': '美西',
+  'US/Central': '美中',
+  'US/Mountain': '美山',
+  PRC: '上海'
+}
+const UTC_ALIAS_RE = /^(?:UTC|Etc\/UTC|GMT|Etc\/GMT)$/i
 const FIXED_OFFSET_RE =
   /^(?:UTC|GMT)?([+-])(\d{1,2})(?::?(\d{2}))?$/i
 const MIN_UTC_OFFSET_MINUTES = -14 * 60
@@ -202,26 +302,36 @@ export interface FormattedClockParts {
   offsetLabel: string
 }
 
+export function resolveCityLabel(ianaTimeZone: string): string {
+  const cleanZone = sanitizeDisplayText(ianaTimeZone)
+  const mapped = IANA_ZH_CITY_MAP[cleanZone]
+  if (mapped) {
+    return mapped
+  }
+  const slashIdx = cleanZone.lastIndexOf('/')
+  const rawCity = slashIdx >= 0 ? cleanZone.slice(slashIdx + 1) : cleanZone
+  return rawCity.replace(/_/g, ' ').trim() || cleanZone
+}
+
 function buildDisplayTimezoneLabels(
   ianaTimeZone: string | null,
   tzAbbr: string | null,
+  offsetMinutes: number,
   offsetLabel: string
 ): { fullTzLabel: string; shortRegionTzLabel: string } {
+  const signedOffset = offsetMinutes === 0 ? 'UTC+0' : offsetLabel
   if (ianaTimeZone && isValidIanaTimeZone(ianaTimeZone)) {
     const cleanZone = sanitizeDisplayText(ianaTimeZone)
-    if (cleanZone === offsetLabel) {
-      return { fullTzLabel: offsetLabel, shortRegionTzLabel: offsetLabel }
+    if (UTC_ALIAS_RE.test(cleanZone) && offsetMinutes === 0) {
+      return { fullTzLabel: 'UTC', shortRegionTzLabel: 'UTC' }
     }
-    const fullTzLabel = `${cleanZone} (${offsetLabel})`
-    const slashIdx = cleanZone.lastIndexOf('/')
-    const shortRegion = slashIdx >= 0 ? cleanZone.slice(slashIdx + 1).trim() : cleanZone
-    const shortRegionTzLabel =
-      shortRegion && shortRegion !== cleanZone ? `${shortRegion} (${offsetLabel})` : fullTzLabel
-    return { fullTzLabel, shortRegionTzLabel }
+    const cityLabel = resolveCityLabel(cleanZone)
+    const display = `${cityLabel} ${signedOffset}`
+    return { fullTzLabel: display, shortRegionTzLabel: display }
   }
   const cleanAbbr = tzAbbr ? sanitizeDisplayText(tzAbbr) : ''
-  if (cleanAbbr && cleanAbbr !== offsetLabel) {
-    const label = `${cleanAbbr} (${offsetLabel})`
+  if (cleanAbbr && cleanAbbr !== offsetLabel && cleanAbbr !== signedOffset) {
+    const label = `${cleanAbbr} ${signedOffset}`
     return { fullTzLabel: label, shortRegionTzLabel: label }
   }
   return { fullTzLabel: offsetLabel, shortRegionTzLabel: offsetLabel }
@@ -260,6 +370,7 @@ function formatFromFixedOffset(
   const { fullTzLabel, shortRegionTzLabel } = buildDisplayTimezoneLabels(
     null,
     explicitAbbr,
+    offsetMinutes,
     offsetLabel
   )
   return {
@@ -333,6 +444,7 @@ export function formatClockParts(
     const { fullTzLabel, shortRegionTzLabel } = buildDisplayTimezoneLabels(
       snapshot.ianaTimeZone,
       tzLabel,
+      offsetMinutes,
       offsetLabel
     )
 
@@ -380,85 +492,7 @@ export function formatAge(ageMs: number): string {
   return `${Math.floor(ageMs / 3_600_000)}h ago`
 }
 
-function buildStatusBarText(
-  hostLabel: string,
-  dateText: string,
-  timeText: string,
-  fullTzLabel: string,
-  shortRegionTzLabel: string,
-  offsetLabel: string,
-  showHostLabel: boolean,
-  showTimezone: boolean
-): string {
-  const cleanHost = sanitizeDisplayText(hostLabel)
-  const cleanDate = sanitizeDisplayText(dateText)
-  const cleanTime = sanitizeDisplayText(timeText)
-  const cleanFullTz = sanitizeDisplayText(fullTzLabel)
-  const cleanShortTz = sanitizeDisplayText(shortRegionTzLabel)
-  const cleanOffset = sanitizeDisplayText(offsetLabel)
-
-  const compose = (h: string, d: string, tz: string): string => {
-    const parts: string[] = []
-    if (h) parts.push(h)
-    if (d) parts.push(d)
-    parts.push(cleanTime)
-    if (tz) parts.push(tz)
-    return parts.join(' ')
-  }
-
-  const hostPart = showHostLabel ? cleanHost : ''
-  const tzFull = showTimezone ? cleanFullTz : ''
-  const tzShort = showTimezone ? cleanShortTz : ''
-  const tzOffset = showTimezone ? cleanOffset : ''
-
-  const tryWithShrunkHost = (d: string, tz: string): string | null => {
-    const full = compose(hostPart, d, tz)
-    if (full.length <= STATUS_BAR_TEXT_MAX) {
-      return full
-    }
-    if (!hostPart) {
-      return null
-    }
-    const tailLen = compose('', d, tz).length + 1
-    const hostBudget = STATUS_BAR_TEXT_MAX - tailLen
-    if (hostBudget >= 4) {
-      const candidate = compose(clampDisplayText(hostPart, hostBudget), d, tz)
-      if (candidate.length <= STATUS_BAR_TEXT_MAX) {
-        return candidate
-      }
-    }
-    return null
-  }
-
-  // 1-2: Full region+offset TZ, shrinking host label first if needed.
-  const fullAttempt = tryWithShrunkHost(cleanDate, tzFull)
-  if (fullAttempt !== null) {
-    return fullAttempt
-  }
-
-  // 3: Shorten multi-segment IANA region to its last segment (e.g. Buenos_Aires (UTC-3)).
-  if (tzShort && tzShort !== tzFull) {
-    const shortAttempt = tryWithShrunkHost(cleanDate, tzShort)
-    if (shortAttempt !== null) {
-      return shortAttempt
-    }
-  }
-
-  // 4-6: Drop host before dropping date/weekday/time/timezone, then simplify TZ cleanly.
-  const fallbacks = [
-    compose('', cleanDate, tzFull),
-    compose('', cleanDate, tzShort),
-    compose('', cleanDate, tzOffset),
-    compose('', cleanDate, '')
-  ]
-  for (const candidate of fallbacks) {
-    if (candidate && candidate.length <= STATUS_BAR_TEXT_MAX) {
-      return candidate
-    }
-  }
-
-  return clampDisplayText(cleanTime, STATUS_BAR_TEXT_MAX)
-}
+export const HOST_STATUS_BAR_TEXT_MAX = 24
 
 export interface FormatClockPatchInput {
   host: ResolvedHost
@@ -469,16 +503,39 @@ export interface FormatClockPatchInput {
   cached?: boolean
 }
 
-export function formatClockStatusBarPatch(input: FormatClockPatchInput): StatusBarPatch {
-  const { host, snapshot, nowMs, settings, staleWarning, cached } = input
-  if (host.kind === 'local' && settings.hideOnLocal) {
-    return {
+function makeHiddenTriplet(tooltip: string): StatusBarItemPatch[] {
+  return [
+    {
+      id: HOST_STATUS_BAR_ITEM_ID,
+      text: '',
+      icon: 'cloud',
+      tone: 'neutral',
+      tooltip,
+      visible: false
+    },
+    {
+      id: STATUS_BAR_ITEM_ID,
       text: '--:--',
+      icon: 'calendar',
+      tone: 'neutral',
+      tooltip,
+      visible: false
+    },
+    {
+      id: TIMEZONE_STATUS_BAR_ITEM_ID,
+      text: '',
       icon: 'globe',
       tone: 'neutral',
-      tooltip: 'Remote Server Time (hidden on local workspace)',
+      tooltip,
       visible: false
     }
+  ]
+}
+
+export function formatClockStatusBarPatches(input: FormatClockPatchInput): StatusBarItemPatch[] {
+  const { host, snapshot, nowMs, settings, staleWarning, cached } = input
+  if (host.kind === 'local' && settings.hideOnLocal) {
+    return makeHiddenTriplet('Remote Server Time (hidden on local workspace)')
   }
 
   const remoteEpochMs = nowMs + snapshot.clockOffsetMs
@@ -489,16 +546,17 @@ export function formatClockStatusBarPatch(input: FormatClockPatchInput): StatusB
     settings.showSeconds
   )
 
-  const text = buildStatusBarText(
-    host.displayLabel,
-    formatted.dateText,
-    formatted.timeText,
-    formatted.fullTzLabel,
-    formatted.shortRegionTzLabel,
-    formatted.offsetLabel,
-    settings.showHostLabel,
-    settings.showTimezone
+  const cleanHost = clampDisplayText(
+    host.kind === 'local' ? 'local' : host.displayLabel,
+    HOST_STATUS_BAR_TEXT_MAX
   )
+  const dateTimeText = clampDisplayText(
+    formatted.dateText && formatted.timeText
+      ? `${formatted.dateText} ${formatted.timeText}`
+      : formatted.timeText || formatted.dateText,
+    STATUS_BAR_TEXT_MAX
+  )
+  const tzText = clampDisplayText(formatted.fullTzLabel, STATUS_BAR_TEXT_MAX)
 
   const effectiveSource = cached ? 'cached' : snapshot.source
   const sourceLabel =
@@ -534,54 +592,111 @@ export function formatClockStatusBarPatch(input: FormatClockPatchInput): StatusB
   }
   segments.push('click to refresh')
 
+  const tooltip = clampDisplayText(segments.join(' · '), STATUS_BAR_TOOLTIP_MAX)
   const isWarning = Boolean(staleWarning)
-  return {
-    text,
-    icon: isWarning ? 'warning' : 'globe',
-    tone: isWarning ? 'warning' : host.kind === 'local' ? 'neutral' : 'accent',
-    tooltip: clampDisplayText(segments.join(' · '), STATUS_BAR_TOOLTIP_MAX),
-    visible: true
-  }
+
+  return [
+    {
+      id: HOST_STATUS_BAR_ITEM_ID,
+      text: cleanHost,
+      icon: host.kind === 'local' ? 'terminal' : 'cloud',
+      tone: 'neutral',
+      tooltip,
+      visible: settings.showHostLabel && cleanHost.length > 0
+    },
+    {
+      id: STATUS_BAR_ITEM_ID,
+      text: dateTimeText,
+      icon: isWarning ? 'warning' : 'calendar',
+      tone: isWarning ? 'warning' : host.kind === 'local' ? 'neutral' : 'accent',
+      tooltip,
+      visible: true
+    },
+    {
+      id: TIMEZONE_STATUS_BAR_ITEM_ID,
+      text: tzText,
+      icon: 'globe',
+      tone: 'neutral',
+      tooltip,
+      visible: settings.showTimezone && tzText.length > 0
+    }
+  ]
 }
 
-export function formatErrorStatusBarPatch(
+export function formatErrorStatusBarPatches(
   host: ResolvedHost | null,
   settings: PluginSettings,
   message: string,
   kind: 'idle' | 'unconfigured' | 'error'
-): StatusBarPatch {
+): StatusBarItemPatch[] {
   if (!host) {
-    return {
-      text: '--:--',
-      icon: 'globe',
-      tone: 'neutral',
-      tooltip: clampDisplayText(
-        `${message} · click to refresh`,
-        STATUS_BAR_TOOLTIP_MAX
-      ),
-      visible: true
-    }
+    const tooltip = clampDisplayText(`${message} · click to refresh`, STATUS_BAR_TOOLTIP_MAX)
+    return [
+      {
+        id: HOST_STATUS_BAR_ITEM_ID,
+        text: '',
+        icon: 'cloud',
+        tone: 'neutral',
+        tooltip,
+        visible: false
+      },
+      {
+        id: STATUS_BAR_ITEM_ID,
+        text: '--:--',
+        icon: 'calendar',
+        tone: 'neutral',
+        tooltip,
+        visible: true
+      },
+      {
+        id: TIMEZONE_STATUS_BAR_ITEM_ID,
+        text: '',
+        icon: 'globe',
+        tone: 'neutral',
+        tooltip,
+        visible: false
+      }
+    ]
   }
   if (host.kind === 'local' && settings.hideOnLocal) {
-    return {
-      text: '--:--',
-      icon: 'globe',
-      tone: 'neutral',
-      tooltip: 'Remote Server Time (hidden on local workspace)',
-      visible: false
-    }
+    return makeHiddenTriplet('Remote Server Time (hidden on local workspace)')
   }
 
-  const label = settings.showHostLabel ? sanitizeDisplayText(host.displayLabel) : ''
-  const text = buildStatusBarText(label, '', '--:--', '', '', '', settings.showHostLabel, false)
-  const tooltipPrefix = `${host.displayLabel}: ${message}`
-  return {
-    text,
-    icon: kind === 'idle' ? 'globe' : 'warning',
-    tone: kind === 'idle' ? 'neutral' : 'warning',
-    tooltip: clampDisplayText(`${tooltipPrefix} · click to refresh`, STATUS_BAR_TOOLTIP_MAX),
-    visible: true
-  }
+  const cleanHost = clampDisplayText(
+    host.kind === 'local' ? 'local' : host.displayLabel,
+    HOST_STATUS_BAR_TEXT_MAX
+  )
+  const tooltip = clampDisplayText(
+    `${host.displayLabel}: ${message} · click to refresh`,
+    STATUS_BAR_TOOLTIP_MAX
+  )
+  const isError = kind !== 'idle'
+  return [
+    {
+      id: HOST_STATUS_BAR_ITEM_ID,
+      text: cleanHost,
+      icon: host.kind === 'local' ? 'terminal' : 'cloud',
+      tone: isError ? 'warning' : 'neutral',
+      tooltip,
+      visible: settings.showHostLabel && cleanHost.length > 0
+    },
+    {
+      id: STATUS_BAR_ITEM_ID,
+      text: '--:--',
+      icon: isError ? 'warning' : 'calendar',
+      tone: isError ? 'warning' : 'neutral',
+      tooltip,
+      visible: true
+    },
+    {
+      id: TIMEZONE_STATUS_BAR_ITEM_ID,
+      text: '',
+      icon: 'globe',
+      tone: 'neutral',
+      tooltip,
+      visible: false
+    }
+  ]
 }
 
 export function parseMappingLines(raw: string): MappingEntry[] {

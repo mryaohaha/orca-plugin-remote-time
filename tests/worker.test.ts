@@ -1,8 +1,15 @@
 import { assert, describe, mockHost, mountWorker, test } from 'orca/testing'
 import { createRemoteTimeController, getEffectiveResyncIntervalMs } from '../src/worker.ts'
 import type { WorkerDeps } from '../src/worker.ts'
-import { DEFAULT_SETTINGS, REFRESH_COMMAND_ID, STATUS_BAR_ITEM_ID, STORAGE_CACHE_KEY } from '../src/types.ts'
-import type { HostCatalog, ProbeResult, ProfileState, WorkspaceRow } from '../src/types.ts'
+import {
+  DEFAULT_SETTINGS,
+  HOST_STATUS_BAR_ITEM_ID,
+  REFRESH_COMMAND_ID,
+  STATUS_BAR_ITEM_ID,
+  STORAGE_CACHE_KEY,
+  TIMEZONE_STATUS_BAR_ITEM_ID
+} from '../src/types.ts'
+import type { HostCatalog, ProbeResult, ProfileState, StatusBarItemId, WorkspaceRow } from '../src/types.ts'
 
 function waitTicks(ms = 25): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms))
@@ -11,7 +18,12 @@ function waitTicks(ms = 25): Promise<void> {
 function makeHarness(options?: {
   nowMs?: number
   workspaces?: WorkspaceRow[]
-  context?: { workspaceId?: string; branch: string; displayName: string; terminals: { id: string }[] } | null
+  context?: {
+    workspaceId?: string
+    branch: string
+    displayName: string
+    terminals: { id: string; title?: string }[]
+  } | null
   settings?: Record<string, string | number | boolean>
   storage?: Record<string, unknown>
   catalog?: HostCatalog | null
@@ -96,15 +108,20 @@ function makeHarness(options?: {
     setNow(next: number) {
       currentNow = next
     },
-    lastStatusUpdate(): Record<string, unknown> | undefined {
-      const updates = host.callsOf('statusBar.update') as Record<string, unknown>[]
+    lastItem(id: StatusBarItemId): Record<string, unknown> | undefined {
+      const updates = (host.callsOf('statusBar.update') as Record<string, unknown>[]).filter(
+        (u) => u.id === id
+      )
       return updates[updates.length - 1]
+    },
+    lastStatusUpdate(): Record<string, unknown> | undefined {
+      return this.lastItem(STATUS_BAR_ITEM_ID)
     }
   }
 }
 
-describe('worker lifecycle with mountWorker', () => {
-  test('handles null startup context, workspace switching, and zero refusals', async () => {
+describe('worker lifecycle with mountWorker (3-item layout)', () => {
+  test('handles null startup context, workspace switching across 3 items, and zero refusals', async () => {
     const h = makeHarness({
       probeHost: async ({ host }): Promise<ProbeResult> => ({
         ok: true,
@@ -124,26 +141,38 @@ describe('worker lifecycle with mountWorker', () => {
       { host: h.host }
     )
     await waitTicks()
-    assert.equal(h.lastStatusUpdate()?.text, '--:--')
-    assert.equal(h.lastStatusUpdate()?.tone, 'neutral')
+    assert.equal(h.lastItem(HOST_STATUS_BAR_ITEM_ID)?.visible, false)
+    assert.equal(h.lastItem(STATUS_BAR_ITEM_ID)?.text, '--:--')
+    assert.equal(h.lastItem(STATUS_BAR_ITEM_ID)?.tone, 'neutral')
+    assert.equal(h.lastItem(TIMEZONE_STATUS_BAR_ITEM_ID)?.visible, false)
 
     await worker.emit('workspace.changed', {
       context: { workspaceId: 'ws-eu', branch: 'main', displayName: 'eu-ws', terminals: [] }
     })
     await waitTicks()
-    assert.equal(h.lastStatusUpdate()?.id, STATUS_BAR_ITEM_ID)
-    assert.equal(h.lastStatusUpdate()?.text, 'prod-eu 2026-01-15 周四 23:35 Europe/Berlin (UTC+1)')
-    assert.equal(h.lastStatusUpdate()?.tone, 'accent')
+    assert.equal(h.lastItem(HOST_STATUS_BAR_ITEM_ID)?.text, 'prod-eu')
+    assert.equal(h.lastItem(HOST_STATUS_BAR_ITEM_ID)?.icon, 'cloud')
+    assert.equal(h.lastItem(HOST_STATUS_BAR_ITEM_ID)?.tone, 'neutral')
+    assert.equal(h.lastItem(HOST_STATUS_BAR_ITEM_ID)?.visible, true)
+
+    assert.equal(h.lastItem(STATUS_BAR_ITEM_ID)?.text, '2026-01-15 周四 23:35')
+    assert.equal(h.lastItem(STATUS_BAR_ITEM_ID)?.icon, 'calendar')
+    assert.equal(h.lastItem(STATUS_BAR_ITEM_ID)?.tone, 'accent')
+    assert.equal(h.lastItem(STATUS_BAR_ITEM_ID)?.visible, true)
+
+    assert.equal(h.lastItem(TIMEZONE_STATUS_BAR_ITEM_ID)?.text, '柏林 UTC+1')
+    assert.equal(h.lastItem(TIMEZONE_STATUS_BAR_ITEM_ID)?.icon, 'globe')
+    assert.equal(h.lastItem(TIMEZONE_STATUS_BAR_ITEM_ID)?.tone, 'neutral')
+    assert.equal(h.lastItem(TIMEZONE_STATUS_BAR_ITEM_ID)?.visible, true)
     assert.equal(worker.refusals.length, 0)
 
-    // Verify SSH snapshot was persisted to storage:own.
     const stored = h.host.data().storage[STORAGE_CACHE_KEY] as Record<string, unknown>
     assert.ok(stored['ssh:ssh-1735000000-eu1111'])
 
     await worker.deactivate()
   })
 
-  test('hydrates cached snapshot from storage immediately while refresh fails with warning', async () => {
+  test('hydrates cached snapshot from storage immediately while refresh fails with warning on clock', async () => {
     const now = Date.UTC(2026, 0, 15, 22, 35, 0)
     const h = makeHarness({
       nowMs: now,
@@ -174,11 +203,13 @@ describe('worker lifecycle with mountWorker', () => {
     )
     await waitTicks()
 
-    const last = h.lastStatusUpdate()
-    assert.equal(last?.text, 'prod-eu 2026-01-15 周四 23:35 Europe/Berlin (UTC+1)')
-    assert.equal(last?.tone, 'warning')
-    assert.equal(last?.icon, 'warning')
-    assert.match(String(last?.tooltip), /Connection refused/)
+    assert.equal(h.lastItem(HOST_STATUS_BAR_ITEM_ID)?.tone, 'neutral')
+    const clock = h.lastItem(STATUS_BAR_ITEM_ID)
+    assert.equal(clock?.text, '2026-01-15 周四 23:35')
+    assert.equal(clock?.tone, 'warning')
+    assert.equal(clock?.icon, 'warning')
+    assert.match(String(clock?.tooltip), /Connection refused/)
+    assert.equal(h.lastItem(TIMEZONE_STATUS_BAR_ITEM_ID)?.text, '柏林 UTC+1')
     assert.equal(worker.refusals.length, 0)
 
     await worker.deactivate()
@@ -218,7 +249,6 @@ describe('worker lifecycle with mountWorker', () => {
       { host: h.host }
     )
 
-    // Switch to EU (slow), then immediately switch to JP (fast).
     await worker.emit('workspace.changed', {
       context: { workspaceId: 'ws-eu', branch: 'main', displayName: 'eu-ws', terminals: [] }
     })
@@ -228,9 +258,10 @@ describe('worker lifecycle with mountWorker', () => {
     await waitTicks()
 
     assert.ok(abortedHosts.includes('ssh:ssh-1735000000-eu1111'))
-    assert.equal(h.lastStatusUpdate()?.text, 'prod-jp 2026-01-16 周五 07:35 Asia/Tokyo (UTC+9)')
+    assert.equal(h.lastItem(HOST_STATUS_BAR_ITEM_ID)?.text, 'prod-jp')
+    assert.equal(h.lastItem(STATUS_BAR_ITEM_ID)?.text, '2026-01-16 周五 07:35')
+    assert.equal(h.lastItem(TIMEZONE_STATUS_BAR_ITEM_ID)?.text, '东京 UTC+9')
 
-    // Late resolution from EU must be completely ignored.
     resolveEu?.({
       ok: true,
       snapshot: {
@@ -245,12 +276,14 @@ describe('worker lifecycle with mountWorker', () => {
     })
     await waitTicks()
 
-    assert.equal(h.lastStatusUpdate()?.text, 'prod-jp 2026-01-16 周五 07:35 Asia/Tokyo (UTC+9)')
+    assert.equal(h.lastItem(HOST_STATUS_BAR_ITEM_ID)?.text, 'prod-jp')
+    assert.equal(h.lastItem(STATUS_BAR_ITEM_ID)?.text, '2026-01-16 周五 07:35')
+    assert.equal(h.lastItem(TIMEZONE_STATUS_BAR_ITEM_ID)?.text, '东京 UTC+9')
     assert.equal(worker.refusals.length, 0)
     await worker.deactivate()
   })
 
-  test('reacts live to settings changes (hideOnLocal, hourFormat, hostTimezones, hostSshMap) and refresh command', async () => {
+  test('reacts live to settings changes (hideOnLocal, showHostLabel, showTimezone, hourFormat, hostTimezones, hostSshMap) and refresh command', async () => {
     let capturedOrca: Parameters<typeof h.controller.activate>[0] | null = null
     let probeCount = 0
     const seenHosts: string[] = []
@@ -293,45 +326,65 @@ describe('worker lifecycle with mountWorker', () => {
       { host: h.host }
     )
     await waitTicks()
-    assert.equal(h.lastStatusUpdate()?.visible, true)
+    assert.equal(h.lastItem(HOST_STATUS_BAR_ITEM_ID)?.visible, true)
+    assert.equal(h.lastItem(STATUS_BAR_ITEM_ID)?.visible, true)
+    assert.equal(h.lastItem(TIMEZONE_STATUS_BAR_ITEM_ID)?.visible, true)
 
-    // Toggle hideOnLocal live via Settings API (fires orca.settings.onDidChange).
     await capturedOrca!.settings.set('hideOnLocal', true)
     await waitTicks()
-    assert.equal(h.lastStatusUpdate()?.visible, false)
+    assert.equal(h.lastItem(HOST_STATUS_BAR_ITEM_ID)?.visible, false)
+    assert.equal(h.lastItem(STATUS_BAR_ITEM_ID)?.visible, false)
+    assert.equal(h.lastItem(TIMEZONE_STATUS_BAR_ITEM_ID)?.visible, false)
 
-    // Switch to unmapped runtime host -> warning status with --:--.
     await worker.emit('workspace.changed', {
       context: { workspaceId: 'ws-rt', branch: 'main', displayName: 'rt-ws', terminals: [] }
     })
     await waitTicks()
-    assert.equal(h.lastStatusUpdate()?.visible, true)
-    assert.equal(h.lastStatusUpdate()?.text, 'paired-node --:--')
-    assert.equal(h.lastStatusUpdate()?.tone, 'warning')
-    assert.equal(h.lastStatusUpdate()?.icon, 'warning')
+    assert.equal(h.lastItem(HOST_STATUS_BAR_ITEM_ID)?.visible, true)
+    assert.equal(h.lastItem(HOST_STATUS_BAR_ITEM_ID)?.tone, 'warning')
+    assert.equal(h.lastItem(STATUS_BAR_ITEM_ID)?.visible, true)
+    assert.equal(h.lastItem(STATUS_BAR_ITEM_ID)?.text, '--:--')
+    assert.equal(h.lastItem(STATUS_BAR_ITEM_ID)?.tone, 'warning')
+    assert.equal(h.lastItem(TIMEZONE_STATUS_BAR_ITEM_ID)?.visible, false)
     assert.equal(probeCount, 1)
 
-    // Set hostSshMap live -> re-probes runtime host immediately.
     await capturedOrca!.settings.set('hostSshMap', 'runtime:unmapped-env=ubuntu@paired.example.com')
     await waitTicks()
     assert.equal(probeCount, 2)
-    assert.equal(h.lastStatusUpdate()?.text, 'paired-node 2026-01-15 周四 14:35 America/Los_Angeles (UTC-8)')
-    assert.equal(h.lastStatusUpdate()?.tone, 'accent')
+    assert.equal(h.lastItem(HOST_STATUS_BAR_ITEM_ID)?.text, 'paired-node')
+    assert.equal(h.lastItem(HOST_STATUS_BAR_ITEM_ID)?.tone, 'neutral')
+    assert.equal(h.lastItem(STATUS_BAR_ITEM_ID)?.text, '2026-01-15 周四 14:35')
+    assert.equal(h.lastItem(STATUS_BAR_ITEM_ID)?.tone, 'accent')
+    assert.equal(h.lastItem(TIMEZONE_STATUS_BAR_ITEM_ID)?.text, '洛杉矶 UTC-8')
+    assert.equal(h.lastItem(TIMEZONE_STATUS_BAR_ITEM_ID)?.visible, true)
     assert.ok(seenHosts[1]?.includes('ubuntu@paired.example.com'))
 
-    // Toggle hourFormat live -> re-renders immediately without re-probing.
+    // Toggling showHostLabel emits ONLY 1 statusBar.update (for remote-host).
+    const callsBeforeHostToggle = h.host.callsOf('statusBar.update').length
+    await capturedOrca!.settings.set('showHostLabel', false)
+    await waitTicks()
+    assert.equal(h.host.callsOf('statusBar.update').length - callsBeforeHostToggle, 1)
+    assert.equal(h.lastItem(HOST_STATUS_BAR_ITEM_ID)?.visible, false)
+
+    // Toggling showTimezone emits ONLY 1 statusBar.update (for remote-timezone).
+    const callsBeforeTzToggle = h.host.callsOf('statusBar.update').length
+    await capturedOrca!.settings.set('showTimezone', false)
+    await waitTicks()
+    assert.equal(h.host.callsOf('statusBar.update').length - callsBeforeTzToggle, 1)
+    assert.equal(h.lastItem(TIMEZONE_STATUS_BAR_ITEM_ID)?.visible, false)
+
+    await capturedOrca!.settings.set('showTimezone', true)
     await capturedOrca!.settings.set('hourFormat', '12h')
     await waitTicks()
     assert.equal(probeCount, 2)
-    assert.equal(h.lastStatusUpdate()?.text, 'paired-node 2026-01-15 周四 2:35 PM America/Los_Angeles (UTC-8)')
+    assert.equal(h.lastItem(STATUS_BAR_ITEM_ID)?.text, '2026-01-15 周四 2:35 PM')
 
-    // Set hostTimezones override live -> switches immediately to Tokyo time.
     await capturedOrca!.settings.set('hostTimezones', 'paired-node=Asia/Tokyo')
     await waitTicks()
-    assert.equal(h.lastStatusUpdate()?.text, 'paired-node 2026-01-16 周五 7:35 AM Asia/Tokyo (UTC+9)')
-    assert.match(String(h.lastStatusUpdate()?.tooltip), /manual override/)
+    assert.equal(h.lastItem(STATUS_BAR_ITEM_ID)?.text, '2026-01-16 周五 7:35 AM')
+    assert.equal(h.lastItem(TIMEZONE_STATUS_BAR_ITEM_ID)?.text, '东京 UTC+9')
+    assert.match(String(h.lastItem(STATUS_BAR_ITEM_ID)?.tooltip), /manual override/)
 
-    // Refresh command re-runs resolution and probe/override path cleanly.
     const cmdRes = await worker.command(REFRESH_COMMAND_ID)
     await waitTicks()
     assert.match(String(cmdRes), /paired-node/)
@@ -356,7 +409,7 @@ describe('worker lifecycle with mountWorker', () => {
     await worker.deactivate()
   })
 
-  test('deduplicates statusBar.update calls across 1s ticks when showSeconds is false', async () => {
+  test('deduplicates per-item statusBar.update calls across 1s ticks when showSeconds is false', async () => {
     const h = makeHarness({
       nowMs: Date.UTC(2026, 0, 15, 22, 35, 0),
       context: { workspaceId: 'ws-eu', branch: 'main', displayName: 'eu-ws', terminals: [] },
@@ -369,19 +422,19 @@ describe('worker lifecycle with mountWorker', () => {
       { host: h.host }
     )
     await waitTicks(100)
-    const countAfterTicks = h.host.callsOf('statusBar.update').length
-    assert.equal(countAfterTicks, 1)
+    // Initial render sends exactly 3 updates (host, clock, timezone).
+    assert.equal(h.host.callsOf('statusBar.update').length, 3)
 
-    // Advancing within the same minute must not emit extra IPC updates.
+    // Advancing within the same minute must emit 0 extra IPC updates.
     h.setNow(Date.UTC(2026, 0, 15, 22, 35, 45))
     await waitTicks(60)
-    assert.equal(h.host.callsOf('statusBar.update').length, 1)
+    assert.equal(h.host.callsOf('statusBar.update').length, 3)
 
-    // Crossing the minute boundary emits exactly one more update.
+    // Crossing the minute boundary updates clock + shared tooltips.
     h.setNow(Date.UTC(2026, 0, 15, 22, 36, 0))
     await waitTicks(60)
-    assert.equal(h.host.callsOf('statusBar.update').length, 2)
-    assert.equal(h.lastStatusUpdate()?.text, 'prod-eu 2026-01-15 周四 23:36 Europe/Berlin (UTC+1)')
+    assert.equal(h.host.callsOf('statusBar.update').length, 6)
+    assert.equal(h.lastItem(STATUS_BAR_ITEM_ID)?.text, '2026-01-15 周四 23:36')
 
     await worker.deactivate()
     const countAfterDeactivate = h.host.callsOf('statusBar.update').length
@@ -426,9 +479,11 @@ describe('worker lifecycle with mountWorker', () => {
     )
     await waitTicks()
     assert.equal(probeCount, 1)
-    assert.equal(h.lastStatusUpdate()?.text, 'paired-node 2026-01-16 周五 07:35 Asia/Tokyo (UTC+9)')
-    assert.equal(h.lastStatusUpdate()?.tone, 'accent')
-    assert.match(String(h.lastStatusUpdate()?.tooltip), /paired terminal/)
+    assert.equal(h.lastItem(HOST_STATUS_BAR_ITEM_ID)?.text, 'paired-node')
+    assert.equal(h.lastItem(STATUS_BAR_ITEM_ID)?.text, '2026-01-16 周五 07:35')
+    assert.equal(h.lastItem(STATUS_BAR_ITEM_ID)?.tone, 'accent')
+    assert.equal(h.lastItem(TIMEZONE_STATUS_BAR_ITEM_ID)?.text, '东京 UTC+9')
+    assert.match(String(h.lastItem(STATUS_BAR_ITEM_ID)?.tooltip), /paired terminal/)
     assert.ok(worker.logs.some((line) => line.includes('transport=terminal')))
 
     const stored = h.host.data().storage[STORAGE_CACHE_KEY] as Record<string, { source: string }>
@@ -447,16 +502,14 @@ describe('worker lifecycle with mountWorker', () => {
       360 * 60_000
     )
 
-    // 10 minutes later, an event must NOT re-probe a fresh (<6h) terminal snapshot.
     h.setNow(startNow + 10 * 60_000)
     await worker.emit('workspace.changed', {
       context: { workspaceId: 'identity:paired-missing', branch: 'main', displayName: 'Paired WS', terminals: [] }
     })
     await waitTicks()
     assert.equal(probeCount, 1)
-    assert.equal(h.lastStatusUpdate()?.tone, 'accent')
+    assert.equal(h.lastItem(STATUS_BAR_ITEM_ID)?.tone, 'accent')
 
-    // Manual refresh click forces immediate re-probe.
     await worker.command(REFRESH_COMMAND_ID)
     await waitTicks()
     assert.equal(probeCount, 2)
@@ -473,14 +526,13 @@ describe('worker lifecycle with mountWorker', () => {
     const h = makeHarness({
       nowMs: startNow,
       context: { workspaceId: 'ws-eu', branch: 'main', displayName: 'eu-ws', terminals: [] },
-      probeHost: async ({ host, signal }) => {
+      probeHost: async ({ signal }) => {
         probeCalls += 1
         signal?.addEventListener('abort', () => {
           aborted = true
         })
         return await new Promise<ProbeResult>((resolve) => {
           releaseProbe = resolve
-          void host
         })
       }
     })
@@ -492,7 +544,6 @@ describe('worker lifecycle with mountWorker', () => {
     await waitTicks()
     assert.equal(probeCalls, 1)
 
-    // Probe terminal opening fires workspace.changed for the SAME workspace with a new terminal.
     await worker.emit('workspace.changed', {
       context: {
         workspaceId: 'ws-eu',
@@ -518,8 +569,8 @@ describe('worker lifecycle with mountWorker', () => {
       }
     })
     await waitTicks()
-    assert.equal(h.lastStatusUpdate()?.text, 'prod-eu 2026-01-15 周四 23:35 Europe/Berlin (UTC+1)')
-    assert.equal(h.lastStatusUpdate()?.tone, 'accent')
+    assert.equal(h.lastItem(STATUS_BAR_ITEM_ID)?.text, '2026-01-15 周四 23:35')
+    assert.equal(h.lastItem(STATUS_BAR_ITEM_ID)?.tone, 'accent')
     assert.equal(worker.refusals.length, 0)
     await worker.deactivate()
   })
@@ -547,7 +598,6 @@ describe('worker lifecycle with mountWorker', () => {
     await waitTicks()
     assert.equal(probeCalls, 1)
 
-    // Switch away to local and back to EU within 60s -> cooldown blocks auto-retry.
     h.setNow(startNow + 15_000)
     await worker.emit('workspace.changed', {
       context: { workspaceId: 'ws-local', branch: 'main', displayName: 'local-ws', terminals: [] }
@@ -558,9 +608,8 @@ describe('worker lifecycle with mountWorker', () => {
     })
     await waitTicks()
     assert.equal(probeCalls, 1)
-    assert.equal(h.lastStatusUpdate()?.tone, 'warning')
+    assert.equal(h.lastItem(STATUS_BAR_ITEM_ID)?.tone, 'warning')
 
-    // Manual refresh click bypasses cooldown immediately.
     await worker.command(REFRESH_COMMAND_ID)
     await waitTicks()
     assert.equal(probeCalls, 2)
@@ -582,7 +631,7 @@ describe('worker lifecycle with mountWorker', () => {
             utcOffsetMinutes: 540,
             tzAbbr: 'JST',
             clockOffsetMs: 0,
-            syncedAtMs: startNow - 5 * 60_000, // 5m old (< 6h)
+            syncedAtMs: startNow - 5 * 60_000,
             source: 'terminal'
           }
         }
@@ -603,16 +652,17 @@ describe('worker lifecycle with mountWorker', () => {
     )
     await waitTicks()
     assert.deepEqual(probedHosts, ['ssh:ssh-1735000000-eu1111'])
-    assert.equal(h.lastStatusUpdate()?.tone, 'warning')
+    assert.equal(h.lastItem(STATUS_BAR_ITEM_ID)?.tone, 'warning')
 
-    // Switch directly to runtime host with fresh (<6h) cached terminal snapshot.
     await worker.emit('workspace.changed', {
       context: { workspaceId: 'ws-rt', branch: 'main', displayName: 'rt-ws', terminals: [] }
     })
     await waitTicks()
     assert.deepEqual(probedHosts, ['ssh:ssh-1735000000-eu1111'])
-    assert.equal(h.lastStatusUpdate()?.text, 'paired-node 2026-01-16 周五 07:35 Asia/Tokyo (UTC+9)')
-    assert.equal(h.lastStatusUpdate()?.tone, 'accent')
+    assert.equal(h.lastItem(HOST_STATUS_BAR_ITEM_ID)?.text, 'paired-node')
+    assert.equal(h.lastItem(STATUS_BAR_ITEM_ID)?.text, '2026-01-16 周五 07:35')
+    assert.equal(h.lastItem(STATUS_BAR_ITEM_ID)?.tone, 'accent')
+    assert.equal(h.lastItem(TIMEZONE_STATUS_BAR_ITEM_ID)?.text, '东京 UTC+9')
     assert.equal(worker.refusals.length, 0)
     await worker.deactivate()
   })

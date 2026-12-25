@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "remote-time",
   "name": "Remote Server Time",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "license": "MIT",
   "author": {
     "name": "mryaohaha",
@@ -24,11 +24,29 @@
   "contributes": {
     "statusBarItems": [
       {
+        "id": "remote-host",
+        "text": "",
+        "icon": "cloud",
+        "tone": "neutral",
+        "tooltip": "Remote Server Host (click to refresh)",
+        "alignment": "right",
+        "command": "remote-time.refresh"
+      },
+      {
         "id": "remote-clock",
         "text": "--:--",
-        "icon": "globe",
+        "icon": "calendar",
         "tone": "neutral",
         "tooltip": "Remote Server Time (click to refresh)",
+        "alignment": "right",
+        "command": "remote-time.refresh"
+      },
+      {
+        "id": "remote-timezone",
+        "text": "",
+        "icon": "globe",
+        "tone": "neutral",
+        "tooltip": "Remote Server Timezone (click to refresh)",
         "alignment": "right",
         "command": "remote-time.refresh"
       }

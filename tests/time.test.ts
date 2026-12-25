@@ -1,13 +1,14 @@
 import { assert, describe, test } from 'orca/testing'
 import {
+  HOST_STATUS_BAR_TEXT_MAX,
   STATUS_BAR_TEXT_MAX,
   STATUS_BAR_TOOLTIP_MAX,
   clampDisplayText,
   computeOffsetMinutesForIana,
   findMappingEntry,
   formatClockSkew,
-  formatClockStatusBarPatch,
-  formatErrorStatusBarPatch,
+  formatClockStatusBarPatches,
+  formatErrorStatusBarPatches,
   formatUtcOffset,
   isValidIanaTimeZone,
   normalizeSettings,
@@ -16,8 +17,21 @@ import {
   parseUtcOffsetMinutes,
   sanitizeDisplayText
 } from '../src/time.ts'
-import { DEFAULT_SETTINGS } from '../src/types.ts'
-import type { ClockSnapshot, ResolvedHost } from '../src/types.ts'
+import {
+  DEFAULT_SETTINGS,
+  HOST_STATUS_BAR_ITEM_ID,
+  STATUS_BAR_ITEM_ID,
+  TIMEZONE_STATUS_BAR_ITEM_ID
+} from '../src/types.ts'
+import type { ClockSnapshot, ResolvedHost, StatusBarItemPatch } from '../src/types.ts'
+
+function byId(patches: StatusBarItemPatch[]) {
+  return {
+    host: patches.find((p) => p.id === HOST_STATUS_BAR_ITEM_ID)!,
+    clock: patches.find((p) => p.id === STATUS_BAR_ITEM_ID)!,
+    tz: patches.find((p) => p.id === TIMEZONE_STATUS_BAR_ITEM_ID)!
+  }
+}
 
 const remoteHost: ResolvedHost = {
   kind: 'ssh',
@@ -98,11 +112,11 @@ describe('time & timezone parsing', () => {
   })
 })
 
-describe('status bar formatting & bounds', () => {
+describe('status bar formatting & bounds (3-item layout)', () => {
   const fixedNowMs = Date.UTC(2026, 0, 15, 22, 35, 9) // Thu Jan 15 2026 22:35:09 UTC
 
-  test('formats full GCP example with Chinese weekday, 24h time, and IANA region (UTC offset)', () => {
-    const gcpNowMs = Date.UTC(2026, 11, 25, 7, 38, 0) // Fri Dec 25 2026 02:38 EST (UTC-5)
+  test('formats 3 color-coded items with Chinese weekday, Chinese city, and shared rich tooltip', () => {
+    const gcpNowMs = Date.UTC(2026, 11, 25, 8, 47, 0) // Fri Dec 25 2026 03:47 EST (UTC-5)
     const gcpSnapshot: ClockSnapshot = {
       hostId: 'runtime:gcp',
       ianaTimeZone: 'America/New_York',
@@ -112,30 +126,60 @@ describe('status bar formatting & bounds', () => {
       syncedAtMs: gcpNowMs,
       source: 'terminal'
     }
-    const patch = formatClockStatusBarPatch({
+    assert.equal(DEFAULT_SETTINGS.showHostLabel, true)
+    assert.equal(DEFAULT_SETTINGS.showTimezone, true)
+
+    const patches = formatClockStatusBarPatches({
       host: { ...remoteHost, kind: 'runtime', displayLabel: 'GCP' },
       snapshot: gcpSnapshot,
       nowMs: gcpNowMs,
       settings: DEFAULT_SETTINGS
     })
-    assert.equal(patch.text, 'GCP 2026-12-25 周五 02:38 America/New_York (UTC-5)')
-    assert.ok(patch.text.length <= STATUS_BAR_TEXT_MAX)
-    assert.equal(patch.icon, 'globe')
-    assert.equal(patch.tone, 'accent')
+    assert.deepEqual(
+      patches.map((p) => p.id),
+      [HOST_STATUS_BAR_ITEM_ID, STATUS_BAR_ITEM_ID, TIMEZONE_STATUS_BAR_ITEM_ID]
+    )
+    const items = byId(patches)
+    assert.equal(items.host.text, 'GCP')
+    assert.equal(items.host.icon, 'cloud')
+    assert.equal(items.host.tone, 'neutral')
+    assert.equal(items.host.visible, true)
 
-    const shSnapshot: ClockSnapshot = {
-      ...gcpSnapshot,
-      ianaTimeZone: 'Asia/Shanghai',
-      utcOffsetMinutes: 480,
-      tzAbbr: 'CST'
+    assert.equal(items.clock.text, '2026-12-25 周五 03:47')
+    assert.equal(items.clock.icon, 'calendar')
+    assert.equal(items.clock.tone, 'accent')
+    assert.equal(items.clock.visible, true)
+
+    assert.equal(items.tz.text, '纽约 UTC-5')
+    assert.equal(items.tz.icon, 'globe')
+    assert.equal(items.tz.tone, 'neutral')
+    assert.equal(items.tz.visible, true)
+
+    assert.equal(items.host.tooltip, items.clock.tooltip)
+    assert.equal(items.tz.tooltip, items.clock.tooltip)
+    assert.match(items.clock.tooltip, /GCP: 2026-12-25 周五 03:47 · America\/New_York \(UTC-5\)/)
+
+    const cases: Array<[string, string, string]> = [
+      ['Asia/Shanghai', '2026-12-25 周五 16:47', '上海 UTC+8'],
+      ['America/Los_Angeles', '2026-12-25 周五 00:47', '洛杉矶 UTC-8'],
+      ['Asia/Tokyo', '2026-12-25 周五 17:47', '东京 UTC+9'],
+      ['Europe/London', '2026-12-25 周五 08:47', '伦敦 UTC+0'],
+      ['UTC', '2026-12-25 周五 08:47', 'UTC'],
+      ['Atlantic/Reykjavik', '2026-12-25 周五 08:47', 'Reykjavik UTC+0'],
+      ['America/Costa_Rica', '2026-12-25 周五 02:47', 'Costa Rica UTC-6']
+    ]
+    for (const [tz, expectedClock, expectedTz] of cases) {
+      const p = byId(
+        formatClockStatusBarPatches({
+          host: { ...remoteHost, kind: 'runtime', displayLabel: 'GCP' },
+          snapshot: { ...gcpSnapshot, ianaTimeZone: tz },
+          nowMs: gcpNowMs,
+          settings: DEFAULT_SETTINGS
+        })
+      )
+      assert.equal(p.clock.text, expectedClock, `clock ${tz}`)
+      assert.equal(p.tz.text, expectedTz, `tz ${tz}`)
     }
-    const shPatch = formatClockStatusBarPatch({
-      host: { ...remoteHost, displayLabel: 'SH' },
-      snapshot: shSnapshot,
-      nowMs: gcpNowMs,
-      settings: { ...DEFAULT_SETTINGS, showSeconds: true }
-    })
-    assert.equal(shPatch.text, 'SH 2026-12-25 周五 15:38:00 Asia/Shanghai (UTC+8)')
   })
 
   test('formats 24h and 12h with automatic DST for IANA zones', () => {
@@ -148,34 +192,41 @@ describe('status bar formatting & bounds', () => {
       syncedAtMs: fixedNowMs,
       source: 'ssh'
     }
-    const patch24 = formatClockStatusBarPatch({
-      host: { ...remoteHost, displayLabel: 'la' },
-      snapshot: laSnapshot,
-      nowMs: fixedNowMs,
-      settings: { ...DEFAULT_SETTINGS, hourFormat: '24h', showSeconds: false }
-    })
-    assert.equal(patch24.text, 'la 2026-01-15 周四 14:35 America/Los_Angeles (UTC-8)')
-    assert.equal(patch24.tone, 'accent')
-    assert.equal(patch24.icon, 'globe')
-    assert.equal(patch24.visible, true)
+    const items24 = byId(
+      formatClockStatusBarPatches({
+        host: { ...remoteHost, displayLabel: 'la' },
+        snapshot: laSnapshot,
+        nowMs: fixedNowMs,
+        settings: { ...DEFAULT_SETTINGS, hourFormat: '24h', showSeconds: false }
+      })
+    )
+    assert.equal(items24.host.text, 'la')
+    assert.equal(items24.clock.text, '2026-01-15 周四 14:35')
+    assert.equal(items24.tz.text, '洛杉矶 UTC-8')
 
-    const patch12Sec = formatClockStatusBarPatch({
-      host: { ...remoteHost, displayLabel: 'la' },
-      snapshot: laSnapshot,
-      nowMs: fixedNowMs,
-      settings: { ...DEFAULT_SETTINGS, hourFormat: '12h', showSeconds: true }
-    })
-    assert.equal(patch12Sec.text, 'la 2026-01-15 周四 2:35:09 PM America/Los_Angeles (UTC-8)')
+    const items12Sec = byId(
+      formatClockStatusBarPatches({
+        host: { ...remoteHost, displayLabel: 'la' },
+        snapshot: laSnapshot,
+        nowMs: fixedNowMs,
+        settings: { ...DEFAULT_SETTINGS, hourFormat: '12h', showSeconds: true }
+      })
+    )
+    assert.equal(items12Sec.clock.text, '2026-01-15 周四 2:35:09 PM')
+    assert.equal(items12Sec.tz.text, '洛杉矶 UTC-8')
 
     // Summer instant automatically flips to UTC-7 (15:35).
     const summerNowMs = Date.UTC(2026, 6, 15, 22, 35, 9) // Wed Jul 15 2026
-    const patchSummer = formatClockStatusBarPatch({
-      host: { ...remoteHost, displayLabel: 'la' },
-      snapshot: laSnapshot,
-      nowMs: summerNowMs,
-      settings: { ...DEFAULT_SETTINGS, hourFormat: '24h', showSeconds: false }
-    })
-    assert.equal(patchSummer.text, 'la 2026-07-15 周三 15:35 America/Los_Angeles (UTC-7)')
+    const itemsSummer = byId(
+      formatClockStatusBarPatches({
+        host: { ...remoteHost, displayLabel: 'la' },
+        snapshot: laSnapshot,
+        nowMs: summerNowMs,
+        settings: { ...DEFAULT_SETTINGS, hourFormat: '24h', showSeconds: false }
+      })
+    )
+    assert.equal(itemsSummer.clock.text, '2026-07-15 周三 15:35')
+    assert.equal(itemsSummer.tz.text, '洛杉矶 UTC-7')
   })
 
   test('formats fixed offset fallback and applies remote clockOffsetMs', () => {
@@ -188,26 +239,32 @@ describe('status bar formatting & bounds', () => {
       syncedAtMs: fixedNowMs,
       source: 'ssh'
     }
-    const patch = formatClockStatusBarPatch({
-      host: { ...remoteHost, displayLabel: 'sg' },
-      snapshot,
-      nowMs: fixedNowMs,
-      settings: { ...DEFAULT_SETTINGS, showSeconds: true }
-    })
+    const items = byId(
+      formatClockStatusBarPatches({
+        host: { ...remoteHost, displayLabel: 'sg' },
+        snapshot,
+        nowMs: fixedNowMs,
+        settings: { ...DEFAULT_SETTINGS, showSeconds: true }
+      })
+    )
     // 2026-01-15 22:35:09 UTC + 2m + 8h = 2026-01-16 Fri 06:37:09
-    assert.equal(patch.text, 'sg 2026-01-16 周五 06:37:09 UTC+8')
-    assert.match(patch.tooltip, /skew \+120s/)
+    assert.equal(items.clock.text, '2026-01-16 周五 06:37:09')
+    assert.equal(items.tz.text, 'UTC+8')
+    assert.match(items.clock.tooltip, /skew \+120s/)
 
-    const withAbbr = formatClockStatusBarPatch({
-      host: { ...remoteHost, displayLabel: 'in' },
-      snapshot: { ...snapshot, utcOffsetMinutes: 330, tzAbbr: 'IST' },
-      nowMs: fixedNowMs,
-      settings: DEFAULT_SETTINGS
-    })
-    assert.equal(withAbbr.text, 'in 2026-01-16 周五 04:07 IST (UTC+5:30)')
+    const withAbbr = byId(
+      formatClockStatusBarPatches({
+        host: { ...remoteHost, displayLabel: 'in' },
+        snapshot: { ...snapshot, utcOffsetMinutes: 330, tzAbbr: 'IST' },
+        nowMs: fixedNowMs,
+        settings: DEFAULT_SETTINGS
+      })
+    )
+    assert.equal(withAbbr.clock.text, '2026-01-16 周五 04:07')
+    assert.equal(withAbbr.tz.text, 'IST UTC+5:30')
   })
 
-  test('healthy cached snapshot keeps globe/accent icon, while staleWarning shows warning', () => {
+  test('healthy cached keeps calendar/accent; staleWarning sets warning only on clock', () => {
     const snapshot: ClockSnapshot = {
       hostId: 'ssh:la',
       ianaTimeZone: 'America/New_York',
@@ -217,32 +274,44 @@ describe('status bar formatting & bounds', () => {
       syncedAtMs: fixedNowMs,
       source: 'ssh'
     }
-    const healthyCached = formatClockStatusBarPatch({
-      host: { ...remoteHost, displayLabel: 'GCP' },
-      snapshot,
-      nowMs: fixedNowMs,
-      settings: DEFAULT_SETTINGS,
-      cached: true
-    })
-    assert.equal(healthyCached.icon, 'globe')
-    assert.equal(healthyCached.tone, 'accent')
-    assert.match(healthyCached.tooltip, /source: cached/)
+    const healthy = byId(
+      formatClockStatusBarPatches({
+        host: { ...remoteHost, displayLabel: 'GCP' },
+        snapshot,
+        nowMs: fixedNowMs,
+        settings: DEFAULT_SETTINGS,
+        cached: true
+      })
+    )
+    assert.equal(healthy.host.icon, 'cloud')
+    assert.equal(healthy.host.tone, 'neutral')
+    assert.equal(healthy.clock.icon, 'calendar')
+    assert.equal(healthy.clock.tone, 'accent')
+    assert.equal(healthy.tz.icon, 'globe')
+    assert.equal(healthy.tz.tone, 'neutral')
+    assert.match(healthy.clock.tooltip, /source: cached/)
 
-    const failedRefresh = formatClockStatusBarPatch({
-      host: { ...remoteHost, displayLabel: 'GCP' },
-      snapshot,
-      nowMs: fixedNowMs,
-      settings: DEFAULT_SETTINGS,
-      cached: true,
-      staleWarning: 'SSH timed out'
-    })
-    assert.equal(failedRefresh.icon, 'warning')
-    assert.equal(failedRefresh.tone, 'warning')
-    assert.match(failedRefresh.tooltip, /SSH timed out/)
+    const stale = byId(
+      formatClockStatusBarPatches({
+        host: { ...remoteHost, displayLabel: 'GCP' },
+        snapshot,
+        nowMs: fixedNowMs,
+        settings: DEFAULT_SETTINGS,
+        cached: true,
+        staleWarning: 'SSH timed out'
+      })
+    )
+    assert.equal(stale.host.icon, 'cloud')
+    assert.equal(stale.host.tone, 'neutral')
+    assert.equal(stale.clock.icon, 'warning')
+    assert.equal(stale.clock.tone, 'warning')
+    assert.equal(stale.tz.icon, 'globe')
+    assert.equal(stale.tz.tone, 'neutral')
+    assert.match(stale.clock.tooltip, /SSH timed out/)
   })
 
-  test('respects showHostLabel, showTimezone, and hideOnLocal settings', () => {
-    const snapshot: ClockSnapshot = {
+  test('handles local, hideOnLocal, showHostLabel/showTimezone, no-workspace, idle, and error states', () => {
+    const localSnapshot: ClockSnapshot = {
       hostId: 'local',
       ianaTimeZone: 'UTC',
       utcOffsetMinutes: 0,
@@ -251,81 +320,127 @@ describe('status bar formatting & bounds', () => {
       syncedAtMs: fixedNowMs,
       source: 'local'
     }
-    const hidden = formatClockStatusBarPatch({
-      host: localHost,
-      snapshot,
-      nowMs: fixedNowMs,
-      settings: { ...DEFAULT_SETTINGS, hideOnLocal: true }
-    })
-    assert.equal(hidden.visible, false)
+    const localItems = byId(
+      formatClockStatusBarPatches({
+        host: localHost,
+        snapshot: localSnapshot,
+        nowMs: fixedNowMs,
+        settings: DEFAULT_SETTINGS
+      })
+    )
+    assert.equal(localItems.host.text, 'local')
+    assert.equal(localItems.host.icon, 'terminal')
+    assert.equal(localItems.host.tone, 'neutral')
+    assert.equal(localItems.clock.icon, 'calendar')
+    assert.equal(localItems.clock.tone, 'neutral')
+    assert.equal(localItems.tz.text, 'UTC')
+    assert.equal(localItems.tz.visible, true)
 
-    const noHost = formatClockStatusBarPatch({
-      host: localHost,
-      snapshot,
-      nowMs: fixedNowMs,
-      settings: { ...DEFAULT_SETTINGS, showHostLabel: false, showTimezone: true }
-    })
-    assert.equal(noHost.text, '2026-01-15 周四 22:35 UTC')
+    const hidden = byId(
+      formatClockStatusBarPatches({
+        host: localHost,
+        snapshot: localSnapshot,
+        nowMs: fixedNowMs,
+        settings: { ...DEFAULT_SETTINGS, hideOnLocal: true }
+      })
+    )
+    assert.equal(hidden.host.visible, false)
+    assert.equal(hidden.clock.visible, false)
+    assert.equal(hidden.tz.visible, false)
 
-    const minimal = formatClockStatusBarPatch({
-      host: localHost,
-      snapshot,
-      nowMs: fixedNowMs,
-      settings: {
-        ...DEFAULT_SETTINGS,
-        showHostLabel: false,
-        showTimezone: false
-      }
-    })
-    assert.equal(minimal.text, '2026-01-15 周四 22:35')
-    assert.equal(minimal.tone, 'neutral')
-    assert.equal(minimal.visible, true)
+    const noHostNoTz = byId(
+      formatClockStatusBarPatches({
+        host: { ...remoteHost, displayLabel: 'GCP' },
+        snapshot: localSnapshot,
+        nowMs: fixedNowMs,
+        settings: { ...DEFAULT_SETTINGS, showHostLabel: false, showTimezone: false }
+      })
+    )
+    assert.equal(noHostNoTz.host.visible, false)
+    assert.equal(noHostNoTz.clock.visible, true)
+    assert.equal(noHostNoTz.tz.visible, false)
+
+    const noWs = byId(formatErrorStatusBarPatches(null, DEFAULT_SETTINGS, 'No active workspace', 'idle'))
+    assert.equal(noWs.host.visible, false)
+    assert.equal(noWs.clock.text, '--:--')
+    assert.equal(noWs.clock.icon, 'calendar')
+    assert.equal(noWs.clock.tone, 'neutral')
+    assert.equal(noWs.clock.visible, true)
+    assert.equal(noWs.tz.visible, false)
+
+    const idle = byId(
+      formatErrorStatusBarPatches(
+        { ...remoteHost, displayLabel: 'GCP' },
+        DEFAULT_SETTINGS,
+        'Syncing...',
+        'idle'
+      )
+    )
+    assert.equal(idle.host.text, 'GCP')
+    assert.equal(idle.host.tone, 'neutral')
+    assert.equal(idle.host.visible, true)
+    assert.equal(idle.clock.text, '--:--')
+    assert.equal(idle.clock.icon, 'calendar')
+    assert.equal(idle.clock.tone, 'neutral')
+    assert.equal(idle.tz.visible, false)
+
+    const err = byId(
+      formatErrorStatusBarPatches(
+        { ...remoteHost, displayLabel: 'GCP' },
+        DEFAULT_SETTINGS,
+        'offline',
+        'error'
+      )
+    )
+    assert.equal(err.host.text, 'GCP')
+    assert.equal(err.host.tone, 'warning')
+    assert.equal(err.host.visible, true)
+    assert.equal(err.clock.text, '--:--')
+    assert.equal(err.clock.icon, 'warning')
+    assert.equal(err.clock.tone, 'warning')
+    assert.equal(err.tz.visible, false)
   })
 
-  test('clamps long host and long IANA region <= 64 while preserving date, weekday, time, and TZ', () => {
+  test('clamps host <= 24, clock/tz <= 64, and tooltip <= 256', () => {
     const veryLongLabel = 'super-long-production-kubernetes-worker-hostname-'.repeat(3)
     const snapshot: ClockSnapshot = {
       hostId: `ssh:${veryLongLabel}`,
-      ianaTimeZone: 'America/Argentina/Buenos_Aires',
+      ianaTimeZone: 'America/Argentina/ComodRivadavia',
       utcOffsetMinutes: -180,
       tzAbbr: 'ART',
       clockOffsetMs: 0,
       syncedAtMs: fixedNowMs,
       source: 'ssh'
     }
-    const patch = formatClockStatusBarPatch({
-      host: { ...remoteHost, displayLabel: veryLongLabel },
-      snapshot,
-      nowMs: fixedNowMs,
-      settings: { ...DEFAULT_SETTINGS, hourFormat: '12h', showSeconds: true },
-      staleWarning: 'refresh failed: '.repeat(20)
-    })
-    assert.ok(patch.text.length <= STATUS_BAR_TEXT_MAX, `text length ${patch.text.length}`)
-    assert.ok(patch.tooltip.length <= STATUS_BAR_TOOLTIP_MAX, `tooltip length ${patch.tooltip.length}`)
-    assert.match(patch.text, /2026-01-15 周四 7:35:09 PM Buenos_Aires \(UTC-3\)$/)
-    assert.equal(patch.tone, 'warning')
-    assert.equal(patch.icon, 'warning')
-
-    // Shorter 24h time leaves budget to shrink host and retain the full multi-segment IANA region.
-    const patch24 = formatClockStatusBarPatch({
-      host: { ...remoteHost, displayLabel: veryLongLabel },
-      snapshot,
-      nowMs: fixedNowMs,
-      settings: DEFAULT_SETTINGS
-    })
-    assert.ok(patch24.text.length <= STATUS_BAR_TEXT_MAX)
-    assert.match(patch24.text, /2026-01-15 周四 19:35 America\/Argentina\/Buenos_Aires \(UTC-3\)$/)
-
-    const errPatch = formatErrorStatusBarPatch(
-      { ...remoteHost, displayLabel: veryLongLabel },
-      DEFAULT_SETTINGS,
-      'x'.repeat(400),
-      'unconfigured'
+    const items = byId(
+      formatClockStatusBarPatches({
+        host: { ...remoteHost, displayLabel: veryLongLabel },
+        snapshot,
+        nowMs: fixedNowMs,
+        settings: { ...DEFAULT_SETTINGS, hourFormat: '12h', showSeconds: true },
+        staleWarning: 'refresh failed: '.repeat(20)
+      })
     )
-    assert.ok(errPatch.text.length <= STATUS_BAR_TEXT_MAX)
-    assert.ok(errPatch.tooltip.length <= STATUS_BAR_TOOLTIP_MAX)
-    assert.match(errPatch.text, /--:--$/)
-    assert.equal(errPatch.tone, 'warning')
+    assert.ok(items.host.text.length <= HOST_STATUS_BAR_TEXT_MAX, `host length ${items.host.text.length}`)
+    assert.ok(items.clock.text.length <= STATUS_BAR_TEXT_MAX)
+    assert.ok(items.tz.text.length <= STATUS_BAR_TEXT_MAX)
+    assert.ok(items.clock.tooltip.length <= STATUS_BAR_TOOLTIP_MAX)
+    assert.equal(items.tz.text, 'ComodRivadavia UTC-3')
+    assert.equal(items.clock.tone, 'warning')
+    assert.equal(items.clock.icon, 'warning')
+
+    const errItems = byId(
+      formatErrorStatusBarPatches(
+        { ...remoteHost, displayLabel: veryLongLabel },
+        DEFAULT_SETTINGS,
+        'x'.repeat(400),
+        'unconfigured'
+      )
+    )
+    assert.ok(errItems.host.text.length <= HOST_STATUS_BAR_TEXT_MAX)
+    assert.ok(errItems.clock.tooltip.length <= STATUS_BAR_TOOLTIP_MAX)
+    assert.equal(errItems.clock.text, '--:--')
+    assert.equal(errItems.clock.tone, 'warning')
   })
 
   test('sanitizes control, newline, bidi, and zero-width characters', () => {

@@ -1,9 +1,9 @@
 # Remote Server Time (`remote-time`)
 
-在 Orca 桌面端右侧状态栏直接显示当前活跃工作区所属远程服务器的完整日期、中文周几、时间与地区时区，默认格式：
-`GCP 2026-12-25 周五 02:38 America/New_York (UTC-5)`
+在 Orca 桌面端右侧状态栏以 3 个配色分明的独立状态栏项展示当前活跃工作区所属远程服务器的信息：
+`☁ GCP` | `📅 2026-12-25 周五 03:47` | `🌐 纽约 UTC-5`
 
-Shows the active remote server's date, Chinese weekday, time, and IANA region/offset directly in the desktop status bar (e.g. `GCP 2026-12-25 周五 02:38 America/New_York (UTC-5)`), with zero-config support for both `ssh:` and paired `runtime:` hosts.
+Displays the active remote server across 3 color-coded right-aligned status bar items using Orca's native spacing and hierarchy (`☁ GCP` neutral, `📅 2026-12-25 周五 03:47` accent, `🌐 纽约 UTC-5` neutral), with zero-config support for both `ssh:` and paired `runtime:` hosts.
 
 ## 功能 / Features
 
@@ -23,8 +23,8 @@ Shows the active remote server's date, Chinese weekday, time, and IANA region/of
 | --- | --- | --- |
 | `hourFormat` | `24h` | `24h` (`14:35`) or `12h` (`2:35 PM`) |
 | `showSeconds` | `false` | Show seconds in status bar |
-| `showHostLabel` | `true` | Prefix time with host short name |
-| `showTimezone` | `true` | Append timezone label / UTC offset |
+| `showHostLabel` | `true` | Show the `remote-host` item (`☁ GCP` / `local`) |
+| `showTimezone` | `true` | Show the `remote-timezone` item (`🌐 纽约 UTC-5`) |
 | `hideOnLocal` | `false` | Hide item when active workspace is local |
 | `allowPairedTerminalProbe` | `true` | Zero-config one-shot auto-closing terminal probe for paired `runtime:` hosts without SSH (cached >= 6h) |
 | `resyncIntervalMinutes` | `10` | Background re-probe interval for SSH hosts (`1`–`1440`) |

@@ -1,10 +1,15 @@
 import { assert, describe, test } from 'orca/testing'
 import {
   REMOTE_PROBE_COMMAND,
+  REMOTE_PROBE_MARKER_BEGIN,
+  REMOTE_PROBE_MARKER_END,
   buildSshArgs,
   parseRemoteProbeOutput,
   probeHostClock,
+  probePairedTerminalClock,
   resolveSshTarget,
+  selectWorktreeSelector,
+  validateSshPort,
   validateSshTarget
 } from '../src/probe.ts'
 import { DEFAULT_SETTINGS } from '../src/types.ts'
@@ -31,7 +36,7 @@ describe('SSH target validation & args builder', () => {
     assert.equal(validateSshTarget(''), null)
   })
 
-  test('buildSshArgs always uses BatchMode, LogLevel=ERROR, -T, and -- before target', () => {
+  test('buildSshArgs always uses BatchMode, LogLevel=ERROR, -T, optional -p, and -- before target', () => {
     const args = buildSshArgs('ubuntu@prod.example.com', 7)
     assert.deepEqual(args, [
       '-o',
@@ -45,7 +50,26 @@ describe('SSH target validation & args builder', () => {
       'ubuntu@prod.example.com',
       REMOTE_PROBE_COMMAND
     ])
+    const portArgs = buildSshArgs('deploy@203.0.113.10', 5, 2222)
+    assert.deepEqual(portArgs, [
+      '-o',
+      'BatchMode=yes',
+      '-o',
+      'ConnectTimeout=5',
+      '-o',
+      'LogLevel=ERROR',
+      '-T',
+      '-p',
+      '2222',
+      '--',
+      'deploy@203.0.113.10',
+      REMOTE_PROBE_COMMAND
+    ])
+    assert.equal(buildSshArgs('deploy@203.0.113.10', 5, 22).includes('-p'), false)
     assert.throws(() => buildSshArgs('-oProxyCommand=touch /tmp/pwn', 5))
+    assert.throws(() => validateSshPort(0))
+    assert.throws(() => validateSshPort(70000))
+    assert.throws(() => validateSshPort(22.5))
   })
 })
 
@@ -87,6 +111,36 @@ describe('remote probe output parser', () => {
     const res2 = parseRemoteProbeOutput(`EPOCH=${Date.UTC(2026, 0, 1)}\nMS=1\n`, 'ssh:x', 0, 0)
     assert.equal(res2.ok, false)
   })
+
+  test('ignores PTY echo, ANSI escapes, CR, and falls back from bogus ENV_TZ to valid SYS_TZ', () => {
+    // Confirm the command string itself does not contain literal begin/end markers.
+    assert.equal(REMOTE_PROBE_COMMAND.includes(REMOTE_PROBE_MARKER_BEGIN), false)
+    assert.equal(REMOTE_PROBE_COMMAND.includes(REMOTE_PROBE_MARKER_END), false)
+
+    const started = Date.UTC(2026, 0, 15, 12, 0, 0, 0)
+    const finished = Date.UTC(2026, 0, 15, 12, 0, 0, 200)
+    const remoteMs = Date.UTC(2026, 0, 15, 12, 0, 1, 100)
+    const ptyOutput = [
+      `\x1b[32mdev@box:~$\x1b[0m ${REMOTE_PROBE_COMMAND}; exit\r`,
+      `\x1b]0;Remote Time Sync\x07${REMOTE_PROBE_MARKER_BEGIN}\r`,
+      `EPOCH=${remoteMs}\r`,
+      `MS=1\r`,
+      `OFFSET=-0500\r`,
+      `ABBR=EST\r`,
+      `ENV_TZ=bogus_tz_value\r`,
+      `SYS_TZ=America/New_York\r`,
+      `${REMOTE_PROBE_MARKER_END}\r`,
+      `logout\r`
+    ].join('\n')
+    const parsed = parseRemoteProbeOutput(ptyOutput, 'runtime:box', started, finished, 'terminal')
+    assert.equal(parsed.ok, true)
+    if (parsed.ok) {
+      assert.equal(parsed.snapshot.source, 'terminal')
+      assert.equal(parsed.snapshot.ianaTimeZone, 'America/New_York')
+      assert.equal(parsed.snapshot.utcOffsetMinutes, -300)
+      assert.equal(parsed.snapshot.clockOffsetMs, 1000)
+    }
+  })
 })
 
 describe('layered probeHostClock & resolveSshTarget', () => {
@@ -100,11 +154,32 @@ describe('layered probeHostClock & resolveSshTarget', () => {
     }
     assert.deepEqual(resolveSshTarget(opaqueHost, DEFAULT_SETTINGS), {
       target: null,
+      port: null,
       source: 'none'
     })
   })
 
-  test('prefers hostSshMap override over catalog SSH label', () => {
+  test('resolves spaced-label ssh target using profile-state user, host, and non-default port', () => {
+    const host: ResolvedHost = {
+      kind: 'ssh',
+      hostId: 'ssh:ssh-1735000000-ab12cd',
+      hostSlug: 'ssh-1735000000-ab12cd',
+      displayLabel: 'My Prod Server',
+      matchKeys: ['ssh:ssh-1735000000-ab12cd', 'My Prod Server'],
+      linkedSshTargetId: 'ssh-1735000000-ab12cd',
+      linkedSshName: 'My Prod Server',
+      sshHost: '203.0.113.10',
+      sshPort: 2222,
+      sshUsername: 'deploy'
+    }
+    assert.deepEqual(resolveSshTarget(host, DEFAULT_SETTINGS), {
+      target: 'deploy@203.0.113.10',
+      port: 2222,
+      source: 'profile'
+    })
+  })
+
+  test('prefers hostSshMap override over catalog SSH label and supports ~/.ssh/config alias', () => {
     const host: ResolvedHost = {
       kind: 'runtime',
       hostId: 'runtime:env-1',
@@ -119,11 +194,26 @@ describe('layered probeHostClock & resolveSshTarget', () => {
         ...DEFAULT_SETTINGS,
         hostSshMap: 'runtime:env-1=deploy@prod.internal'
       }),
-      { target: 'deploy@prod.internal', source: 'map' }
+      { target: 'deploy@prod.internal', port: null, source: 'map' }
     )
     assert.deepEqual(resolveSshTarget(host, DEFAULT_SETTINGS), {
       target: 'catalog-alias',
+      port: null,
       source: 'catalog'
+    })
+
+    const aliasOnly: ResolvedHost = {
+      kind: 'runtime',
+      hostId: 'runtime:env-2',
+      hostSlug: 'env-2',
+      displayLabel: 'eu-box',
+      matchKeys: ['runtime:env-2', 'env-2', 'eu-box'],
+      sshConfigAlias: 'eu-box'
+    }
+    assert.deepEqual(resolveSshTarget(aliasOnly, DEFAULT_SETTINGS), {
+      target: 'eu-box',
+      port: null,
+      source: 'ssh-config'
     })
   })
 
@@ -153,7 +243,7 @@ describe('layered probeHostClock & resolveSshTarget', () => {
     }
   })
 
-  test('returns unconfigured for unmapped runtime host and invalid_target for unsafe hostSshMap', async () => {
+  test('returns unconfigured for unmapped runtime host when paired terminal probe is disabled', async () => {
     const runtimeHost: ResolvedHost = {
       kind: 'runtime',
       hostId: 'runtime:box',
@@ -161,7 +251,10 @@ describe('layered probeHostClock & resolveSshTarget', () => {
       displayLabel: 'box',
       matchKeys: ['runtime:box', 'box']
     }
-    const unconfigured = await probeHostClock({ host: runtimeHost, settings: DEFAULT_SETTINGS })
+    const unconfigured = await probeHostClock({
+      host: runtimeHost,
+      settings: { ...DEFAULT_SETTINGS, allowPairedTerminalProbe: false }
+    })
     assert.equal(unconfigured.ok, false)
     if (!unconfigured.ok) {
       assert.equal(unconfigured.reason, 'unconfigured')
@@ -175,5 +268,129 @@ describe('layered probeHostClock & resolveSshTarget', () => {
     if (!unsafe.ok) {
       assert.equal(unsafe.reason, 'invalid_target')
     }
+  })
+})
+
+describe('paired terminal probe lifecycle (Layer 4)', () => {
+  test('selectWorktreeSelector formats identity, folder, raw id, and fallback safely', () => {
+    assert.equal(selectWorktreeSelector('identity:abc'), 'identity:abc')
+    assert.equal(selectWorktreeSelector('folder:f1'), 'folder:f1')
+    assert.equal(selectWorktreeSelector('repo-1::/srv/app'), 'id:repo-1::/srv/app')
+    assert.equal(selectWorktreeSelector('plain-id'), 'active')
+    assert.equal(selectWorktreeSelector(undefined), 'active')
+  })
+
+  test('runs create -> wait -> read -> close --tab and retries active on selector_not_found', async () => {
+    const calls: string[][] = []
+    const now = Date.UTC(2026, 0, 15, 12, 0, 0)
+    let createAttempt = 0
+    const res = await probePairedTerminalClock({
+      host: {
+        kind: 'runtime',
+        hostId: 'runtime:env-mac',
+        hostSlug: 'env-mac',
+        displayLabel: 'paired-mac',
+        matchKeys: ['runtime:env-mac'],
+        envSelector: 'env-mac',
+        workspaceId: 'repo-1::/srv/app'
+      },
+      timeoutMs: 8000,
+      nowMs: () => now,
+      runCliJson: async (args) => {
+        calls.push(args)
+        if (args[1] === 'create') {
+          createAttempt += 1
+          if (createAttempt === 1) {
+            throw new Error('selector_not_found: worktree missing')
+          }
+          return { ok: true, result: { terminal: { handle: 'term_42' } } }
+        }
+        if (args[1] === 'wait') {
+          return { ok: true }
+        }
+        if (args[1] === 'read') {
+          return {
+            ok: true,
+            result: {
+              terminal: {
+                tail: [
+                  REMOTE_PROBE_MARKER_BEGIN,
+                  `EPOCH=${now}`,
+                  'MS=1',
+                  'OFFSET=+0900',
+                  'ABBR=JST',
+                  'ENV_TZ=',
+                  'SYS_TZ=Asia/Tokyo',
+                  REMOTE_PROBE_MARKER_END
+                ]
+              }
+            }
+          }
+        }
+        return { ok: true }
+      }
+    })
+    assert.equal(res.ok, true)
+    if (res.ok) {
+      assert.equal(res.snapshot.source, 'terminal')
+      assert.equal(res.snapshot.ianaTimeZone, 'Asia/Tokyo')
+    }
+    assert.equal(calls.length, 5)
+    assert.equal(calls[0][5], 'id:repo-1::/srv/app')
+    assert.equal(calls[1][5], 'active')
+    assert.equal(calls[2][1], 'wait')
+    assert.equal(calls[3][1], 'read')
+    assert.deepEqual(calls[4], [
+      'terminal',
+      'close',
+      '--environment',
+      'env-mac',
+      '--terminal',
+      'term_42',
+      '--tab',
+      '--json'
+    ])
+  })
+
+  test('always calls close --tab even when read throws or signal aborts', async () => {
+    const calls: { args: string[]; aborted: boolean }[] = []
+    const controller = new AbortController()
+    const res = await probePairedTerminalClock({
+      host: {
+        kind: 'runtime',
+        hostId: 'runtime:env-fail',
+        hostSlug: 'env-fail',
+        displayLabel: 'env-fail',
+        matchKeys: ['runtime:env-fail'],
+        envSelector: 'env-fail'
+      },
+      timeoutMs: 8000,
+      signal: controller.signal,
+      nowMs: () => Date.UTC(2026, 0, 15, 12, 0, 0),
+      runCliJson: async (args, opts) => {
+        calls.push({ args, aborted: Boolean(opts?.signal?.aborted) })
+        if (args[1] === 'create') {
+          return { ok: true, result: { terminal: { handle: 'term_99' } } }
+        }
+        if (args[1] === 'wait') {
+          controller.abort()
+          const abortErr = new Error('aborted')
+          abortErr.name = 'AbortError'
+          throw abortErr
+        }
+        if (args[1] === 'read') {
+          throw new Error('should not read after abort')
+        }
+        return { ok: true }
+      }
+    })
+    assert.equal(res.ok, false)
+    if (!res.ok) {
+      assert.equal(res.reason, 'aborted')
+    }
+    const closeCall = calls[calls.length - 1]
+    assert.equal(closeCall.args[1], 'close')
+    assert.ok(closeCall.args.includes('--tab'))
+    assert.equal(closeCall.aborted, false)
   })
 })

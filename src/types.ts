@@ -1,7 +1,7 @@
 import type { HostMethods } from 'orca/host'
 
 export type HourFormat = '24h' | '12h'
-export type ClockSource = 'local' | 'ssh' | 'override' | 'cached'
+export type ClockSource = 'local' | 'ssh' | 'terminal' | 'override' | 'cached'
 export type HostKind = 'local' | 'ssh' | 'runtime' | 'unknown'
 export type StatusBarTone = 'neutral' | 'accent' | 'success' | 'warning' | 'danger'
 export type StatusBarIcon = 'globe' | 'warning' | 'info' | 'refresh'
@@ -12,6 +12,7 @@ export interface PluginSettings {
   showHostLabel: boolean
   showTimezone: boolean
   hideOnLocal: boolean
+  allowPairedTerminalProbe: boolean
   resyncIntervalMinutes: number
   sshTimeoutSeconds: number
   hostTimezones: string
@@ -24,6 +25,7 @@ export const DEFAULT_SETTINGS: PluginSettings = {
   showHostLabel: true,
   showTimezone: true,
   hideOnLocal: false,
+  allowPairedTerminalProbe: true,
   resyncIntervalMinutes: 10,
   sshTimeoutSeconds: 5,
   hostTimezones: '',
@@ -66,6 +68,23 @@ export interface HostCatalog {
   fetchedAtMs: number
 }
 
+export interface SshTargetRecord {
+  id: string
+  label?: string
+  host?: string
+  port?: number
+  username?: string
+  configHost?: string
+}
+
+export interface ProfileState {
+  profileId: string
+  activeWorkspaceExecutionHostId: string | null
+  activeWorktreeId: string | null
+  activeWorkspaceKey: string | null
+  sshTargets: SshTargetRecord[]
+}
+
 export interface ResolvedHost {
   kind: HostKind
   hostId: string
@@ -80,6 +99,18 @@ export interface ResolvedHost {
   linkedSshTargetId?: string | null
   /** SSH alias/label from `orca host list` (host.name), only populated when matching an SSH target. */
   linkedSshName?: string | null
+  /** Full SSH target details from local read-only profile-state.db when available. */
+  sshConfigHost?: string | null
+  sshHost?: string | null
+  sshPort?: number | null
+  sshUsername?: string | null
+  sshLabel?: string | null
+  /** Exact non-wildcard ~/.ssh/config Host alias matched for a runtime:... host. */
+  sshConfigAlias?: string | null
+  /** Selector passed to `orca --environment` for paired runtime:... hosts. */
+  envSelector?: string | null
+  /** Platform reported for paired runtime:... host (e.g. linux, darwin, win32). */
+  envPlatform?: string | null
   hostMetaName?: string | null
 }
 
@@ -96,6 +127,7 @@ export interface ClockSnapshot {
 export type ProbeFailureReason =
   | 'unconfigured'
   | 'ssh_failed'
+  | 'terminal_failed'
   | 'timeout'
   | 'invalid_target'
   | 'parse_error'

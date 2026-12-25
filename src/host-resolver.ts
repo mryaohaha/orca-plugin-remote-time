@@ -1,14 +1,16 @@
 import { execFile } from 'node:child_process'
-import { accessSync, closeSync, constants, openSync, readSync } from 'node:fs'
+import { accessSync, closeSync, constants, openSync, readFileSync, readSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { delimiter, join } from 'node:path'
+import { delimiter, dirname, join } from 'node:path'
 import type {
   EnvironmentMetadata,
   HostCatalog,
   HostKind,
   HostMetadata,
+  ProfileState,
   ProjectRow,
   ResolvedHost,
+  SshTargetRecord,
   WorkspaceContext,
   WorkspaceRow
 } from './types.ts'
@@ -16,6 +18,8 @@ import type {
 export const HOST_CATALOG_TTL_MS = 60_000
 const CLI_TIMEOUT_MS = 4_000
 const CLI_MAX_BUFFER_BYTES = 512 * 1024
+const SSH_CONFIG_MAX_BYTES = 256 * 1024
+const SSH_ALIAS_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
 
 export interface ParsedHostId {
   kind: HostKind
@@ -84,11 +88,9 @@ export function parseHostId(rawHostId: string | null | undefined): ParsedHostId 
 
 export function isOpaqueInternalHostId(slug: string): boolean {
   const trimmed = slug.trim()
-  // Orca SSH target IDs generated from ~/.ssh/config look like ssh-<ts>-<rand>.
   if (/^ssh-\d{10,}-[a-z0-9]+$/i.test(trimmed)) {
     return true
   }
-  // Standard UUIDv4 / generic UUID.
   if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(trimmed)) {
     return true
   }
@@ -115,12 +117,9 @@ function findHostMeta(
   if (parsed.kind === 'ssh') {
     return (
       catalog.hosts.find(
-        (h) =>
-          h.kind === 'ssh' && (h.id === parsed.hostSlug || h.id === parsed.hostId)
+        (h) => h.kind === 'ssh' && (h.id === parsed.hostSlug || h.id === parsed.hostId)
       ) ??
-      catalog.hosts.find(
-        (h) => h.id === parsed.hostSlug || h.id === parsed.hostId
-      ) ??
+      catalog.hosts.find((h) => h.id === parsed.hostSlug || h.id === parsed.hostId) ??
       null
     )
   }
@@ -131,9 +130,7 @@ function findHostMeta(
           h.kind === 'environment' &&
           (h.id === parsed.hostSlug || h.id === parsed.hostId || h.name === parsed.hostSlug)
       ) ??
-      catalog.hosts.find(
-        (h) => h.id === parsed.hostSlug || h.id === parsed.hostId
-      ) ??
+      catalog.hosts.find((h) => h.id === parsed.hostSlug || h.id === parsed.hostId) ??
       null
     )
   }
@@ -162,15 +159,91 @@ function findEnvMeta(
   )
 }
 
+function findSshTargetRecord(
+  profileState: ProfileState | null | undefined,
+  targetId: string | null
+): SshTargetRecord | null {
+  if (!profileState || !targetId) return null
+  return profileState.sshTargets.find((t) => t.id === targetId) ?? null
+}
+
+export function parseSshConfigAliases(content: string): string[] {
+  const aliases: string[] = []
+  const seen = new Set<string>()
+  for (const rawLine of content.split(/\r?\n/)) {
+    const commentIdx = rawLine.indexOf('#')
+    const line = (commentIdx >= 0 ? rawLine.slice(0, commentIdx) : rawLine).trim()
+    if (!line) continue
+    const match = /^Host\s+(.+)$/i.exec(line)
+    if (!match) continue
+    for (const token of match[1].trim().split(/\s+/)) {
+      if (!token || token.includes('*') || token.includes('?') || token.startsWith('!')) {
+        continue
+      }
+      if (!SSH_ALIAS_RE.test(token)) {
+        continue
+      }
+      if (!seen.has(token)) {
+        seen.add(token)
+        aliases.push(token)
+      }
+    }
+  }
+  return aliases
+}
+
+export function readSshConfigAliases(
+  configPath: string = join(homedir(), '.ssh', 'config')
+): string[] {
+  try {
+    const stat = statSync(configPath)
+    if (!stat.isFile() || stat.size > SSH_CONFIG_MAX_BYTES) {
+      return []
+    }
+    return parseSshConfigAliases(readFileSync(configPath, 'utf8'))
+  } catch {
+    return []
+  }
+}
+
+function matchExactSshConfigAlias(
+  candidates: readonly string[],
+  aliases: readonly string[] | undefined
+): string | null {
+  if (!aliases || aliases.length === 0) return null
+  for (const candidate of candidates) {
+    const trimmed = candidate.trim()
+    if (!trimmed) continue
+    const exact = aliases.find((alias) => alias === trimmed)
+    if (exact) return exact
+  }
+  for (const candidate of candidates) {
+    const lower = candidate.trim().toLowerCase()
+    if (!lower) continue
+    const ci = aliases.find((alias) => alias.toLowerCase() === lower)
+    if (ci) return ci
+  }
+  return null
+}
+
 export interface ResolveActiveHostInput {
   context: WorkspaceContext
   workspaces: readonly WorkspaceRow[]
   projects: readonly ProjectRow[]
   catalog?: HostCatalog | null
+  profileState?: ProfileState | null
+  sshConfigAliases?: readonly string[]
 }
 
 export function resolveActiveHost(input: ResolveActiveHostInput): ResolvedHost | null {
-  const { context, workspaces, projects, catalog = null } = input
+  const {
+    context,
+    workspaces,
+    projects,
+    catalog = null,
+    profileState = null,
+    sshConfigAliases
+  } = input
   if (!context) {
     return null
   }
@@ -191,15 +264,27 @@ export function resolveActiveHost(input: ResolveActiveHostInput): ResolvedHost |
     project = projects.find((row) => row.id === workspace.projectId) ?? null
   }
 
-  // If workspaceId is present but missing from workspace.list(), avoid falsely labeling it local.
-  if (!workspace && context.workspaceId) {
-    const label = context.displayName?.trim() || context.workspaceId
+  // Paired runtime:... workspaces are omitted from workspace.list(), and undefined workspaceId
+  // can happen on very long IDs; consult local read-only profile-state.db as authoritative fallback.
+  if (
+    rawHostId === null &&
+    (!workspace || context.workspaceId === undefined || !project?.hostId) &&
+    profileState?.activeWorkspaceExecutionHostId
+  ) {
+    rawHostId = profileState.activeWorkspaceExecutionHostId
+  }
+
+  // If workspace wasn't found (or workspaceId is missing) and profile state has no hostId either,
+  // avoid falsely labeling a potentially remote workspace as local.
+  if ((!workspace || context.workspaceId === undefined) && !rawHostId) {
+    const label = context.displayName?.trim() || context.workspaceId || 'workspace'
+    const fallbackId = context.workspaceId ?? label
     return {
       kind: 'unknown',
-      hostId: `unresolved:${context.workspaceId}`,
-      hostSlug: context.workspaceId,
+      hostId: `unresolved:${fallbackId}`,
+      hostSlug: fallbackId,
       displayLabel: label,
-      matchKeys: [context.workspaceId, label].filter(Boolean),
+      matchKeys: [context.workspaceId ?? '', label].filter(Boolean),
       workspaceId: context.workspaceId,
       workspaceName: context.displayName || undefined
     }
@@ -231,7 +316,10 @@ export function resolveActiveHost(input: ResolveActiveHostInput): ResolvedHost |
     }
   }
 
-  const hostMetaName = envMeta?.name?.trim() || hostMeta?.name?.trim() || null
+  const sshRecord = findSshTargetRecord(profileState, linkedSshTargetId)
+  const hostMetaName =
+    envMeta?.name?.trim() || hostMeta?.name?.trim() || sshRecord?.label?.trim() || null
+
   let displayLabel: string
   if (parsed.kind === 'local') {
     displayLabel = 'local'
@@ -274,8 +362,24 @@ export function resolveActiveHost(input: ResolveActiveHostInput): ResolvedHost |
     pushUniqueKey(matchKeys, linkedSshTargetId)
   }
   pushUniqueKey(matchKeys, linkedSshName)
+  pushUniqueKey(matchKeys, sshRecord?.label)
+  pushUniqueKey(matchKeys, sshRecord?.configHost)
+  pushUniqueKey(matchKeys, sshRecord?.host)
   pushUniqueKey(matchKeys, project?.name)
   pushUniqueKey(matchKeys, displayLabel)
+
+  const sshConfigAlias =
+    parsed.kind === 'runtime' && !linkedSshTargetId
+      ? matchExactSshConfigAlias(
+          [
+            envMeta?.name ?? '',
+            hostMeta?.name ?? '',
+            hostMeta?.machineName ?? '',
+            parsed.hostSlug
+          ],
+          sshConfigAliases
+        )
+      : null
 
   return {
     kind: parsed.kind,
@@ -289,6 +393,16 @@ export function resolveActiveHost(input: ResolveActiveHostInput): ResolvedHost |
     projectId: workspace?.projectId ?? null,
     linkedSshTargetId,
     linkedSshName,
+    sshConfigHost: sshRecord?.configHost ?? null,
+    sshHost: sshRecord?.host ?? null,
+    sshPort: sshRecord?.port ?? null,
+    sshUsername: sshRecord?.username ?? null,
+    sshLabel: sshRecord?.label ?? null,
+    sshConfigAlias,
+    envSelector:
+      parsed.kind === 'runtime' ? envMeta?.id || hostMeta?.id || parsed.hostSlug : null,
+    envPlatform:
+      parsed.kind === 'runtime' ? envMeta?.hostPlatform || hostMeta?.platform || null : null,
     hostMetaName
   }
 }
@@ -406,9 +520,12 @@ export function parseEnvironmentListJson(stdout: string): EnvironmentMetadata[] 
 function isUsableOrcaCliBinary(candidatePath: string): boolean {
   if (!candidatePath) return false
   try {
-    accessSync(candidatePath, constants.X_OK)
+    accessSync(candidatePath, process.platform === 'win32' ? constants.F_OK : constants.X_OK)
   } catch {
     return false
+  }
+  if (process.platform === 'win32') {
+    return true
   }
   // Guard against GNOME Orca screen reader (a Python script named `orca` on Linux PATH).
   let fd: number | null = null
@@ -436,28 +553,105 @@ function isUsableOrcaCliBinary(candidatePath: string): boolean {
   }
 }
 
+export function buildOrcaCliCandidates(options?: {
+  platform?: NodeJS.Platform
+  env?: NodeJS.ProcessEnv
+  home?: string
+  execPath?: string
+}): string[] {
+  const platform = options?.platform ?? process.platform
+  const env = options?.env ?? process.env
+  const home = options?.home ?? homedir()
+  const execPath = options?.execPath ?? process.execPath
+  const candidates: string[] = []
+
+  if (env.ORCA_CLI_COMMAND?.trim()) {
+    candidates.push(env.ORCA_CLI_COMMAND.trim())
+  }
+
+  // Derive relative to the outermost running Orca .app bundle (handles Orca Helper.app paths).
+  const appMatch = /^(.*?\.app)[\\/]Contents[\\/]/i.exec(execPath)
+  if (appMatch) {
+    candidates.push(
+      join(appMatch[1], 'Contents', 'Resources', 'bin', 'orca'),
+      join(appMatch[1], 'Contents', 'Resources', 'bin', 'orca-ide')
+    )
+  } else if (execPath) {
+    const execDir = dirname(execPath)
+    if (platform === 'win32') {
+      candidates.push(
+        join(execDir, 'resources', 'bin', 'orca.exe'),
+        join(execDir, 'resources', 'bin', 'orca.cmd'),
+        join(execDir, '..', 'resources', 'bin', 'orca.exe'),
+        join(execDir, '..', 'resources', 'bin', 'orca.cmd')
+      )
+    } else {
+      candidates.push(
+        join(execDir, 'resources', 'bin', 'orca-ide'),
+        join(execDir, '..', 'resources', 'bin', 'orca-ide'),
+        join(execDir, 'resources', 'bin', 'orca'),
+        join(execDir, '..', 'resources', 'bin', 'orca')
+      )
+    }
+  }
+
+  if (platform === 'darwin') {
+    candidates.push(
+      '/Applications/Orca.app/Contents/Resources/bin/orca',
+      '/Applications/Orca.app/Contents/Resources/bin/orca-ide',
+      join(home, 'Applications', 'Orca.app', 'Contents', 'Resources', 'bin', 'orca'),
+      join(home, 'Applications', 'Orca.app', 'Contents', 'Resources', 'bin', 'orca-ide'),
+      join(home, 'Library', 'Application Support', 'Orca', 'cli', 'bin', 'orca'),
+      '/opt/homebrew/bin/orca',
+      '/usr/local/bin/orca'
+    )
+  } else if (platform === 'win32') {
+    const localAppData = env.LOCALAPPDATA?.trim() || join(home, 'AppData', 'Local')
+    const appData = env.APPDATA?.trim() || join(home, 'AppData', 'Roaming')
+    const userProfile = env.USERPROFILE?.trim() || home
+    candidates.push(
+      join(localAppData, 'Programs', 'Orca', 'resources', 'bin', 'orca.exe'),
+      join(localAppData, 'Programs', 'Orca', 'resources', 'bin', 'orca.cmd'),
+      join(appData, 'Orca', 'cli', 'bin', 'orca.cmd'),
+      join(userProfile, '.orca', 'cli', 'bin', 'orca.cmd')
+    )
+  } else {
+    candidates.push(
+      join(home, '.config', 'orca', 'linux-orca-cli-shim', 'orca'),
+      join(home, '.config', 'orca', 'cli', 'bin', 'orca'),
+      join(home, '.orca', 'cli', 'bin', 'orca'),
+      '/opt/Orca/resources/bin/orca-ide'
+    )
+  }
+
+  const pathEnv = env.PATH ?? ''
+  for (const dir of pathEnv.split(delimiter)) {
+    if (!dir) continue
+    if (platform === 'win32') {
+      candidates.push(join(dir, 'orca.exe'), join(dir, 'orca.cmd'), join(dir, 'orca'))
+    } else {
+      candidates.push(join(dir, 'orca'))
+    }
+  }
+
+  const deduped: string[] = []
+  const seen = new Set<string>()
+  for (const candidate of candidates) {
+    if (!seen.has(candidate)) {
+      seen.add(candidate)
+      deduped.push(candidate)
+    }
+  }
+  return deduped
+}
+
 let cachedCliPath: string | null | undefined
 
 export function discoverOrcaCliPath(refresh = false): string | null {
   if (!refresh && cachedCliPath !== undefined) {
     return cachedCliPath
   }
-  const home = homedir()
-  const candidates: string[] = []
-  if (process.env.ORCA_CLI_COMMAND) {
-    candidates.push(process.env.ORCA_CLI_COMMAND)
-  }
-  candidates.push(
-    join(home, '.config', 'orca', 'linux-orca-cli-shim', 'orca'),
-    join(home, '.config', 'orca', 'cli', 'bin', 'orca'),
-    join(home, '.orca', 'cli', 'bin', 'orca')
-  )
-  const pathEnv = process.env.PATH ?? ''
-  for (const dir of pathEnv.split(delimiter)) {
-    if (!dir) continue
-    candidates.push(join(dir, 'orca'))
-  }
-  for (const candidate of candidates) {
+  for (const candidate of buildOrcaCliCandidates()) {
     if (isUsableOrcaCliBinary(candidate)) {
       cachedCliPath = candidate
       return candidate
@@ -467,41 +661,55 @@ export function discoverOrcaCliPath(refresh = false): string | null {
   return null
 }
 
-function buildSanitizedCliEnv(): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...process.env }
-  // `orca host list` and `orca environment list` reject pairing/environment overrides.
+export function buildSanitizedCliEnv(baseEnv: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...baseEnv }
   delete env.ORCA_PAIRING_CODE
   delete env.ORCA_REMOTE_PAIRING
   delete env.ORCA_ENVIRONMENT
   return env
 }
 
-function runCliCommand(
+export function runOrcaCliCommand(
   cliPath: string,
   args: string[],
-  signal?: AbortSignal
-): Promise<string> {
+  options?: { signal?: AbortSignal; timeoutMs?: number }
+): Promise<{ stdout: string; stderr: string }> {
   return new Promise((resolve, reject) => {
     execFile(
       cliPath,
       args,
       {
-        timeout: CLI_TIMEOUT_MS,
+        timeout: options?.timeoutMs ?? CLI_TIMEOUT_MS,
         maxBuffer: CLI_MAX_BUFFER_BYTES,
         shell: false,
         windowsHide: true,
         env: buildSanitizedCliEnv(),
-        signal
+        signal: options?.signal
       },
-      (err, stdout) => {
+      (err, stdout, stderr) => {
         if (err) {
-          reject(err)
+          const enriched = err as NodeJS.ErrnoException & { stderr?: string; stdout?: string }
+          enriched.stdout = String(stdout ?? '')
+          enriched.stderr = String(stderr ?? '')
+          reject(enriched)
           return
         }
-        resolve(String(stdout))
+        resolve({ stdout: String(stdout ?? ''), stderr: String(stderr ?? '') })
       }
     )
   })
+}
+
+export async function runOrcaCliJson(
+  args: string[],
+  options?: { signal?: AbortSignal; timeoutMs?: number; cliPath?: string | null }
+): Promise<unknown> {
+  const cliPath = options?.cliPath === undefined ? discoverOrcaCliPath() : options.cliPath
+  if (!cliPath) {
+    throw new Error('Orca CLI executable not found.')
+  }
+  const { stdout } = await runOrcaCliCommand(cliPath, args, options)
+  return extractJsonEnvelope(stdout)
 }
 
 export async function loadHostCatalogFromCli(options?: {
@@ -514,8 +722,8 @@ export async function loadHostCatalogFromCli(options?: {
     return null
   }
   const [hostsOut, envsOut] = await Promise.allSettled([
-    runCliCommand(cliPath, ['host', 'list', '--json'], options?.signal),
-    runCliCommand(cliPath, ['environment', 'list', '--json'], options?.signal)
+    runOrcaCliCommand(cliPath, ['host', 'list', '--json'], { signal: options?.signal }),
+    runOrcaCliCommand(cliPath, ['environment', 'list', '--json'], { signal: options?.signal })
   ])
   if (hostsOut.status === 'rejected' && envsOut.status === 'rejected') {
     return null
@@ -524,7 +732,7 @@ export async function loadHostCatalogFromCli(options?: {
     hostsOut.status === 'fulfilled'
       ? (() => {
           try {
-            return parseHostListJson(hostsOut.value)
+            return parseHostListJson(hostsOut.value.stdout)
           } catch {
             return []
           }
@@ -534,7 +742,7 @@ export async function loadHostCatalogFromCli(options?: {
     envsOut.status === 'fulfilled'
       ? (() => {
           try {
-            return parseEnvironmentListJson(envsOut.value)
+            return parseEnvironmentListJson(envsOut.value.stdout)
           } catch {
             return []
           }

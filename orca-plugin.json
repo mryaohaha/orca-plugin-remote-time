@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "remote-time",
   "name": "Remote Server Time",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "license": "MIT",
   "author": {
     "name": "mryaohaha",
@@ -79,6 +79,13 @@
         "description": "Hide the status bar item when the active workspace runs on this machine.",
         "type": "boolean",
         "default": false
+      },
+      {
+        "key": "allowPairedTerminalProbe",
+        "title": "Allow Paired Terminal Probe",
+        "description": "When a paired remote server has no SSH target configured, run a one-shot auto-closing terminal probe via the Orca CLI to read its clock and timezone (cached for at least 6 hours).",
+        "type": "boolean",
+        "default": true
       },
       {
         "key": "resyncIntervalMinutes",

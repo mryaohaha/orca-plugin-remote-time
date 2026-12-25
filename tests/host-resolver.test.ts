@@ -1,12 +1,14 @@
 import { assert, describe, test } from 'orca/testing'
 import {
+  buildOrcaCliCandidates,
   isOpaqueInternalHostId,
   parseEnvironmentListJson,
   parseHostId,
   parseHostListJson,
+  parseSshConfigAliases,
   resolveActiveHost
 } from '../src/host-resolver.ts'
-import type { HostCatalog, ProjectRow, WorkspaceRow } from '../src/types.ts'
+import type { HostCatalog, ProfileState, ProjectRow, WorkspaceRow } from '../src/types.ts'
 
 const catalog: HostCatalog = {
   fetchedAtMs: 1_000,
@@ -224,6 +226,109 @@ describe('resolveActiveHost', () => {
     assert.equal(resolved?.kind, 'ssh')
     assert.equal(resolved?.displayLabel, 'eu-main')
     assert.equal(resolved?.linkedSshName, null)
+  })
+
+  test('resolves paired runtime workspace missing from workspace.list via profileState', () => {
+    const profileState: ProfileState = {
+      profileId: 'default',
+      activeWorkspaceExecutionHostId: 'runtime:env-no-ssh',
+      activeWorktreeId: 'identity:paired-wt',
+      activeWorkspaceKey: null,
+      sshTargets: []
+    }
+    const resolved = resolveActiveHost({
+      context: {
+        workspaceId: 'identity:paired-wt',
+        branch: 'main',
+        displayName: 'Orca remote time statusbar',
+        terminals: []
+      },
+      workspaces, // does NOT contain identity:paired-wt
+      projects,
+      catalog,
+      profileState,
+      sshConfigAliases: ['paired-mac', 'other-box']
+    })
+    assert.equal(resolved?.kind, 'runtime')
+    assert.equal(resolved?.hostId, 'runtime:env-no-ssh')
+    assert.equal(resolved?.displayLabel, 'paired-mac')
+    assert.equal(resolved?.envSelector, 'env-no-ssh')
+    assert.equal(resolved?.sshConfigAlias, 'paired-mac')
+  })
+
+  test('uses profileState when context.workspaceId is undefined and attaches full sshTargets record', () => {
+    const profileState: ProfileState = {
+      profileId: 'default',
+      activeWorkspaceExecutionHostId: 'ssh:ssh-1735000000-ab12cd',
+      activeWorktreeId: null,
+      activeWorkspaceKey: null,
+      sshTargets: [
+        {
+          id: 'ssh-1735000000-ab12cd',
+          label: 'Prod EU (Spaced)',
+          host: '203.0.113.10',
+          port: 2222,
+          username: 'ubuntu'
+        }
+      ]
+    }
+    const resolved = resolveActiveHost({
+      context: { branch: 'main', displayName: 'long-id-ws', terminals: [] },
+      workspaces,
+      projects,
+      catalog: null,
+      profileState
+    })
+    assert.equal(resolved?.kind, 'ssh')
+    assert.equal(resolved?.displayLabel, 'Prod EU (Spaced)')
+    assert.equal(resolved?.sshHost, '203.0.113.10')
+    assert.equal(resolved?.sshPort, 2222)
+    assert.equal(resolved?.sshUsername, 'ubuntu')
+
+    const missingBoth = resolveActiveHost({
+      context: { branch: 'main', displayName: 'no-id', terminals: [] },
+      workspaces,
+      projects,
+      catalog: null,
+      profileState: null
+    })
+    assert.equal(missingBoth?.kind, 'unknown')
+  })
+})
+
+describe('SSH config aliases & cross-platform Orca CLI candidates', () => {
+  test('parses non-wildcard Host aliases and skips comments, negations, and globs', () => {
+    const content = `
+      # comment
+      Host * *.internal !bastion
+      Host prod-eu prod-eu-v2 # inline comment
+        HostName 203.0.113.10
+      Host db?
+      Host good_host.01
+    `
+    assert.deepEqual(parseSshConfigAliases(content), ['prod-eu', 'prod-eu-v2', 'good_host.01'])
+  })
+
+  test('includes macOS app-bundle and execPath-derived CLI paths', () => {
+    const macCandidates = buildOrcaCliCandidates({
+      platform: 'darwin',
+      home: '/Users/alice',
+      execPath: '/Applications/CustomOrca.app/Contents/Frameworks/Orca Helper.app/Contents/MacOS/Orca Helper',
+      env: { PATH: '/usr/bin' }
+    })
+    assert.ok(macCandidates.includes('/Applications/Orca.app/Contents/Resources/bin/orca'))
+    assert.ok(macCandidates.includes('/Applications/Orca.app/Contents/Resources/bin/orca-ide'))
+    assert.ok(macCandidates.includes('/Applications/CustomOrca.app/Contents/Resources/bin/orca'))
+    assert.ok(macCandidates.includes('/opt/homebrew/bin/orca'))
+
+    const winCandidates = buildOrcaCliCandidates({
+      platform: 'win32',
+      home: 'C:\\Users\\alice',
+      execPath: 'C:\\Users\\alice\\AppData\\Local\\Programs\\Orca\\Orca.exe',
+      env: { LOCALAPPDATA: 'C:\\Users\\alice\\AppData\\Local', PATH: '' }
+    })
+    assert.ok(winCandidates.some((p) => p.includes('orca.exe')))
+    assert.ok(winCandidates.some((p) => p.includes('orca.cmd')))
   })
 })
 

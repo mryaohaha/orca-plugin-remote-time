@@ -3,14 +3,17 @@ import type { Disposable, OrcaWorkerApi } from 'orca/worker'
 import {
   HOST_CATALOG_TTL_MS,
   loadHostCatalogFromCli,
+  readSshConfigAliases,
   resolveActiveHost
 } from './host-resolver.ts'
 import { createLocalClockSnapshot, probeHostClock } from './probe.ts'
-import type { SshRunner } from './probe.ts'
+import type { CliJsonRunner, SshRunner } from './probe.ts'
+import { loadProfileState } from './profile-state.ts'
 import {
   findMappingEntry,
   formatClockStatusBarPatch,
   formatErrorStatusBarPatch,
+  formatUtcOffset,
   normalizeSettings,
   parseTimezoneSpec
 } from './time.ts'
@@ -25,12 +28,14 @@ import type {
   HostCatalog,
   PluginSettings,
   ProbeResult,
+  ProfileState,
   ResolvedHost,
   StatusBarPatch,
   WorkspaceContext
 } from './types.ts'
 
 const MAX_CACHED_SNAPSHOTS = 64
+const MIN_TERMINAL_RESYNC_MINUTES = 360
 
 export interface WorkerDeps {
   nowMs?: () => number
@@ -40,12 +45,16 @@ export interface WorkerDeps {
     signal?: AbortSignal
     nowMs?: () => number
     runSsh?: SshRunner
+    runCliJson?: CliJsonRunner
   }) => Promise<ProbeResult>
   loadHostCatalog?: (options?: {
     signal?: AbortSignal
     nowMs?: number
   }) => Promise<HostCatalog | null>
+  loadProfileState?: () => Promise<ProfileState | null>
+  loadSshConfigAliases?: () => string[]
   runSsh?: SshRunner
+  runCliJson?: CliJsonRunner
   tickIntervalMs?: number
 }
 
@@ -66,6 +75,7 @@ function isValidClockSnapshot(value: unknown): value is ClockSnapshot {
   if (
     row.source !== 'local' &&
     row.source !== 'ssh' &&
+    row.source !== 'terminal' &&
     row.source !== 'override' &&
     row.source !== 'cached'
   ) {
@@ -89,7 +99,7 @@ function parseSnapshotCache(raw: unknown): Map<string, ClockSnapshot> {
 
 function serializeSnapshotCache(map: Map<string, ClockSnapshot>): JsonValue {
   const entries = [...map.entries()]
-    .filter(([, snapshot]) => snapshot.source === 'ssh')
+    .filter(([, snapshot]) => snapshot.source === 'ssh' || snapshot.source === 'terminal')
     .sort((a, b) => b[1].syncedAtMs - a[1].syncedAtMs)
     .slice(0, MAX_CACHED_SNAPSHOTS)
 
@@ -102,10 +112,21 @@ function serializeSnapshotCache(map: Map<string, ClockSnapshot>): JsonValue {
       tzAbbr: snapshot.tzAbbr,
       clockOffsetMs: snapshot.clockOffsetMs,
       syncedAtMs: snapshot.syncedAtMs,
-      source: 'ssh'
+      source: snapshot.source
     }
   }
   return out
+}
+
+export function getEffectiveResyncIntervalMs(
+  settings: PluginSettings,
+  snapshot: ClockSnapshot | null
+): number {
+  const baseMinutes = Math.max(1, Math.min(1440, settings.resyncIntervalMinutes))
+  if (snapshot?.source === 'terminal') {
+    return Math.max(baseMinutes, MIN_TERMINAL_RESYNC_MINUTES) * 60_000
+  }
+  return baseMinutes * 60_000
 }
 
 export interface RemoteTimeController {
@@ -117,7 +138,10 @@ export function createRemoteTimeController(deps?: WorkerDeps): RemoteTimeControl
   const now = deps?.nowMs ?? (() => Date.now())
   const probeHost = deps?.probeHost ?? probeHostClock
   const loadCatalog = deps?.loadHostCatalog ?? loadHostCatalogFromCli
+  const loadProfile = deps?.loadProfileState ?? (() => loadProfileState())
+  const loadAliases = deps?.loadSshConfigAliases ?? (() => readSshConfigAliases())
   const runSsh = deps?.runSsh
+  const runCliJson = deps?.runCliJson
   const tickIntervalMs = deps?.tickIntervalMs ?? 1000
 
   let orcaApi: OrcaWorkerApi | null = null
@@ -131,6 +155,7 @@ export function createRemoteTimeController(deps?: WorkerDeps): RemoteTimeControl
   let activeSnapshotIsCached = false
   let activeError: { kind: 'idle' | 'unconfigured' | 'error'; message: string } | null = null
   let lastRenderedKey: string | null = null
+  let lastLoggedHostId: string | null = null
   let activeSeq = 0
   let currentAbort: AbortController | null = null
   let tickTimer: ReturnType<typeof setInterval> | null = null
@@ -160,7 +185,6 @@ export function createRemoteTimeController(deps?: WorkerDeps): RemoteTimeControl
         visible: patch.visible
       })
     } catch (err) {
-      // Allow a retry on next render if the IPC call failed.
       if (lastRenderedKey === key) {
         lastRenderedKey = null
       }
@@ -204,6 +228,14 @@ export function createRemoteTimeController(deps?: WorkerDeps): RemoteTimeControl
     const intervalMs = Math.max(1, Math.min(1440, settings.resyncIntervalMinutes)) * 60_000
     resyncTimer = setInterval(() => {
       if (disposed || !activeHost) return
+      const candidate = activeSnapshot ?? cachedSnapshots.get(activeHost.hostId) ?? null
+      // Respect the longer 6h auto-resync TTL for paired terminal probes so tabs never flash every 10m.
+      if (
+        candidate?.source === 'terminal' &&
+        now() - candidate.syncedAtMs < getEffectiveResyncIntervalMs(settings, candidate)
+      ) {
+        return
+      }
       void refreshForContext(lastContext, { forceProbe: true, forceCatalog: false })
     }, intervalMs)
     if (typeof resyncTimer === 'object' && 'unref' in resyncTimer) {
@@ -298,11 +330,12 @@ export function createRemoteTimeController(deps?: WorkerDeps): RemoteTimeControl
       activeSnapshot = null
       activeSnapshotIsCached = false
       activeError = null
+      lastLoggedHostId = null
       renderCurrent()
       return
     }
 
-    const [workspacesRes, projectsRes] = await Promise.all([
+    const [workspacesRes, projectsRes, profileState] = await Promise.all([
       orcaApi.host.call('workspace.list').catch((err) => {
         log(`workspace.list failed: ${err instanceof Error ? err.message : String(err)}`)
         return { workspaces: [], truncated: false }
@@ -310,16 +343,20 @@ export function createRemoteTimeController(deps?: WorkerDeps): RemoteTimeControl
       orcaApi.host.call('project.list').catch((err) => {
         log(`project.list failed: ${err instanceof Error ? err.message : String(err)}`)
         return { projects: [], truncated: false }
-      })
+      }),
+      loadProfile().catch(() => null)
     ])
 
     if (isStale()) return
 
+    const sshConfigAliases = loadAliases()
     let resolved = resolveActiveHost({
       context,
       workspaces: workspacesRes.workspaces,
       projects: projectsRes.projects,
-      catalog: hostCatalog
+      catalog: hostCatalog,
+      profileState,
+      sshConfigAliases
     })
 
     if (resolved && (resolved.kind === 'ssh' || resolved.kind === 'runtime')) {
@@ -332,7 +369,9 @@ export function createRemoteTimeController(deps?: WorkerDeps): RemoteTimeControl
         context,
         workspaces: workspacesRes.workspaces,
         projects: projectsRes.projects,
-        catalog
+        catalog,
+        profileState,
+        sshConfigAliases
       })
     }
 
@@ -341,6 +380,7 @@ export function createRemoteTimeController(deps?: WorkerDeps): RemoteTimeControl
       activeSnapshot = null
       activeSnapshotIsCached = false
       activeError = null
+      lastLoggedHostId = null
       renderCurrent()
       return
     }
@@ -348,6 +388,13 @@ export function createRemoteTimeController(deps?: WorkerDeps): RemoteTimeControl
     const previousHostId = activeHost?.hostId ?? null
     const hostChanged = previousHostId !== resolved.hostId
     activeHost = resolved
+
+    if (resolved.hostId !== lastLoggedHostId || options.forceProbe) {
+      lastLoggedHostId = resolved.hostId
+      log(
+        `resolved hostKind=${resolved.kind} hostId=${resolved.hostId} label=${resolved.displayLabel}`
+      )
+    }
 
     // Instant path: valid manual override or local host.
     const immediate = getImmediateSnapshot(resolved)
@@ -359,22 +406,26 @@ export function createRemoteTimeController(deps?: WorkerDeps): RemoteTimeControl
       return
     }
 
-    // Avoid re-probing remote hosts on unrelated workspace.changed events (e.g. terminal rename).
-    const maxAgeMs = Math.max(1, settings.resyncIntervalMinutes) * 60_000
+    const cached = cachedSnapshots.get(resolved.hostId) ?? null
+    const existingForAge =
+      !hostChanged && activeSnapshot && !activeSnapshotIsCached ? activeSnapshot : cached
+
+    // Avoid re-probing remote hosts on unrelated workspace.changed events (e.g. terminal rename),
+    // and avoid flashing paired terminal probes when a fresh (<6h) cached terminal snapshot exists.
     if (
       !options.forceProbe &&
-      !hostChanged &&
-      activeSnapshot &&
-      !activeSnapshotIsCached &&
+      existingForAge &&
       !activeError &&
-      now() - activeSnapshot.syncedAtMs < maxAgeMs
+      now() - existingForAge.syncedAtMs < getEffectiveResyncIntervalMs(settings, existingForAge) &&
+      (!hostChanged || existingForAge.source === 'terminal')
     ) {
+      activeSnapshot = existingForAge
+      activeSnapshotIsCached = false
       renderCurrent()
       return
     }
 
     // Hydrate from cached snapshot immediately so switching hosts shows time while refreshing.
-    const cached = cachedSnapshots.get(resolved.hostId) ?? null
     if (cached) {
       activeSnapshot = cached
       activeSnapshotIsCached = true
@@ -392,7 +443,8 @@ export function createRemoteTimeController(deps?: WorkerDeps): RemoteTimeControl
       settings,
       signal: controller.signal,
       nowMs: now,
-      runSsh
+      runSsh,
+      runCliJson
     })
 
     if (isStale()) return
@@ -401,7 +453,13 @@ export function createRemoteTimeController(deps?: WorkerDeps): RemoteTimeControl
       activeSnapshot = result.snapshot
       activeSnapshotIsCached = false
       activeError = null
-      if (result.snapshot.source === 'ssh') {
+      const tzTag =
+        result.snapshot.ianaTimeZone ??
+        formatUtcOffset(result.snapshot.utcOffsetMinutes ?? 0)
+      log(
+        `probe ok hostKind=${resolved.kind} hostId=${resolved.hostId} transport=${result.snapshot.source} tz=${tzTag} skewMs=${result.snapshot.clockOffsetMs}`
+      )
+      if (result.snapshot.source === 'ssh' || result.snapshot.source === 'terminal') {
         cachedSnapshots.set(resolved.hostId, result.snapshot)
         renderCurrent()
         await persistSnapshots()
@@ -414,6 +472,10 @@ export function createRemoteTimeController(deps?: WorkerDeps): RemoteTimeControl
     if (result.reason === 'aborted') {
       return
     }
+
+    log(
+      `probe failed hostKind=${resolved.kind} hostId=${resolved.hostId} reason=${result.reason}`
+    )
 
     if (cached) {
       activeSnapshot = cached
@@ -469,7 +531,8 @@ export function createRemoteTimeController(deps?: WorkerDeps): RemoteTimeControl
     const probeConfigChanged =
       prev.hostTimezones !== settings.hostTimezones ||
       prev.hostSshMap !== settings.hostSshMap ||
-      prev.sshTimeoutSeconds !== settings.sshTimeoutSeconds
+      prev.sshTimeoutSeconds !== settings.sshTimeoutSeconds ||
+      prev.allowPairedTerminalProbe !== settings.allowPairedTerminalProbe
 
     if (probeConfigChanged) {
       await refreshForContext(lastContext, { forceProbe: true, forceCatalog: false })
@@ -489,6 +552,7 @@ export function createRemoteTimeController(deps?: WorkerDeps): RemoteTimeControl
       activeSnapshotIsCached = false
       activeError = null
       lastRenderedKey = null
+      lastLoggedHostId = null
       hasReceivedContextEvent = false
       cachedSnapshots.clear()
 

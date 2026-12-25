@@ -1,8 +1,8 @@
 import { assert, describe, mockHost, mountWorker, test } from 'orca/testing'
-import { createRemoteTimeController } from '../src/worker.ts'
+import { createRemoteTimeController, getEffectiveResyncIntervalMs } from '../src/worker.ts'
 import type { WorkerDeps } from '../src/worker.ts'
-import { REFRESH_COMMAND_ID, STATUS_BAR_ITEM_ID, STORAGE_CACHE_KEY } from '../src/types.ts'
-import type { HostCatalog, ProbeResult, WorkspaceRow } from '../src/types.ts'
+import { DEFAULT_SETTINGS, REFRESH_COMMAND_ID, STATUS_BAR_ITEM_ID, STORAGE_CACHE_KEY } from '../src/types.ts'
+import type { HostCatalog, ProbeResult, ProfileState, WorkspaceRow } from '../src/types.ts'
 
 function waitTicks(ms = 25): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms))
@@ -15,6 +15,7 @@ function makeHarness(options?: {
   settings?: Record<string, string | number | boolean>
   storage?: Record<string, unknown>
   catalog?: HostCatalog | null
+  profileState?: ProfileState | null
   probeHost?: WorkerDeps['probeHost']
   tickIntervalMs?: number
 }) {
@@ -83,6 +84,8 @@ function makeHarness(options?: {
   const controller = createRemoteTimeController({
     nowMs: () => currentNow,
     loadHostCatalog: async () => (options?.catalog === undefined ? defaultCatalog : options.catalog),
+    loadProfileState: async () => options?.profileState ?? null,
+    loadSshConfigAliases: () => [],
     probeHost: options?.probeHost,
     tickIntervalMs: options?.tickIntervalMs ?? 60_000
   })
@@ -385,5 +388,79 @@ describe('worker lifecycle with mountWorker', () => {
     h.setNow(Date.UTC(2026, 0, 15, 22, 37, 0))
     await waitTicks(60)
     assert.equal(h.host.callsOf('statusBar.update').length, countAfterDeactivate)
+  })
+
+  test('persists terminal snapshot with 6h auto-resync TTL, skips re-probe after 10m, and forces on click', async () => {
+    const startNow = Date.UTC(2026, 0, 15, 22, 35, 0)
+    let probeCount = 0
+    const h = makeHarness({
+      nowMs: startNow,
+      context: { workspaceId: 'identity:paired-missing', branch: 'main', displayName: 'Paired WS', terminals: [] },
+      profileState: {
+        profileId: 'default',
+        activeWorkspaceExecutionHostId: 'runtime:unmapped-env',
+        activeWorktreeId: 'identity:paired-missing',
+        activeWorkspaceKey: null,
+        sshTargets: []
+      },
+      probeHost: async ({ host }) => {
+        probeCount += 1
+        return {
+          ok: true,
+          snapshot: {
+            hostId: host.hostId,
+            ianaTimeZone: 'Asia/Tokyo',
+            utcOffsetMinutes: 540,
+            tzAbbr: 'JST',
+            clockOffsetMs: 0,
+            syncedAtMs: startNow,
+            source: 'terminal'
+          }
+        }
+      }
+    })
+
+    const worker = await mountWorker(
+      { default: (orca) => h.controller.activate(orca), deactivate: () => h.controller.deactivate() },
+      { host: h.host }
+    )
+    await waitTicks()
+    assert.equal(probeCount, 1)
+    assert.equal(h.lastStatusUpdate()?.text, 'paired-node 07:35 UTC+9')
+    assert.equal(h.lastStatusUpdate()?.tone, 'accent')
+    assert.match(String(h.lastStatusUpdate()?.tooltip), /paired terminal/)
+    assert.ok(worker.logs.some((line) => line.includes('transport=terminal')))
+
+    const stored = h.host.data().storage[STORAGE_CACHE_KEY] as Record<string, { source: string }>
+    assert.equal(stored['runtime:unmapped-env']?.source, 'terminal')
+
+    assert.equal(
+      getEffectiveResyncIntervalMs(DEFAULT_SETTINGS, {
+        hostId: 'runtime:unmapped-env',
+        ianaTimeZone: 'Asia/Tokyo',
+        utcOffsetMinutes: 540,
+        tzAbbr: 'JST',
+        clockOffsetMs: 0,
+        syncedAtMs: startNow,
+        source: 'terminal'
+      }),
+      360 * 60_000
+    )
+
+    // 10 minutes later, an event must NOT re-probe a fresh (<6h) terminal snapshot.
+    h.setNow(startNow + 10 * 60_000)
+    await worker.emit('workspace.changed', {
+      context: { workspaceId: 'identity:paired-missing', branch: 'main', displayName: 'Paired WS', terminals: [] }
+    })
+    await waitTicks()
+    assert.equal(probeCount, 1)
+    assert.equal(h.lastStatusUpdate()?.tone, 'accent')
+
+    // Manual refresh click forces immediate re-probe.
+    await worker.command(REFRESH_COMMAND_ID)
+    await waitTicks()
+    assert.equal(probeCount, 2)
+    assert.equal(worker.refusals.length, 0)
+    await worker.deactivate()
   })
 })

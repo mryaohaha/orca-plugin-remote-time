@@ -47,9 +47,18 @@ export function clampDisplayText(value: string, maxLength: number): string {
     return clean
   }
   if (maxLength <= 1) {
-    return clean.slice(0, maxLength)
+    const first = Array.from(clean)[0] ?? ''
+    return first.length <= maxLength ? first : ''
   }
-  return `${clean.slice(0, maxLength - 1).trimEnd()}…`
+  const budget = maxLength - 1
+  let out = ''
+  for (const ch of clean) {
+    if (out.length + ch.length > budget) {
+      break
+    }
+    out += ch
+  }
+  return `${out.trimEnd()}…`
 }
 
 export function isValidIanaTimeZone(raw: string): boolean {
@@ -421,7 +430,9 @@ export function formatClockStatusBarPatch(input: FormatClockPatchInput): StatusB
         ? 'manual override'
         : effectiveSource === 'cached'
           ? 'cached'
-          : 'ssh'
+          : effectiveSource === 'terminal'
+            ? 'paired terminal'
+            : 'ssh'
 
   const tzDetail = snapshot.ianaTimeZone
     ? `${snapshot.ianaTimeZone} (${formatted.offsetLabel})`
@@ -432,7 +443,11 @@ export function formatClockStatusBarPatch(input: FormatClockPatchInput): StatusB
     tzDetail,
     `source: ${sourceLabel}`
   ]
-  if (snapshot.source === 'ssh' || effectiveSource === 'cached') {
+  if (
+    snapshot.source === 'ssh' ||
+    snapshot.source === 'terminal' ||
+    effectiveSource === 'cached'
+  ) {
     segments.push(`skew ${formatClockSkew(snapshot.clockOffsetMs)}`)
     segments.push(`synced ${formatAge(nowMs - snapshot.syncedAtMs)}`)
   }
@@ -562,6 +577,10 @@ export function normalizeSettings(raw: Record<string, unknown> | null | undefine
       typeof src.showTimezone === 'boolean' ? src.showTimezone : DEFAULT_SETTINGS.showTimezone,
     hideOnLocal:
       typeof src.hideOnLocal === 'boolean' ? src.hideOnLocal : DEFAULT_SETTINGS.hideOnLocal,
+    allowPairedTerminalProbe:
+      typeof src.allowPairedTerminalProbe === 'boolean'
+        ? src.allowPairedTerminalProbe
+        : DEFAULT_SETTINGS.allowPairedTerminalProbe,
     resyncIntervalMinutes: clampInteger(
       src.resyncIntervalMinutes,
       DEFAULT_SETTINGS.resyncIntervalMinutes,
@@ -578,8 +597,4 @@ export function normalizeSettings(raw: Record<string, unknown> | null | undefine
       typeof src.hostTimezones === 'string' ? src.hostTimezones : DEFAULT_SETTINGS.hostTimezones,
     hostSshMap: typeof src.hostSshMap === 'string' ? src.hostSshMap : DEFAULT_SETTINGS.hostSshMap
   }
-}
-
-export function getTickIntervalMs(showSeconds: boolean): number {
-  return showSeconds ? 1000 : 15_000
 }

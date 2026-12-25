@@ -238,6 +238,16 @@ describe('status bar formatting & bounds', () => {
     assert.equal(formatClockSkew(12), '0ms')
     assert.equal(formatClockSkew(-2500), '-2.5s')
   })
+
+  test('clamps emoji strings without splitting UTF-16 surrogate pairs', () => {
+    const clamped = clampDisplayText('ab🚀cd', 4) // 'ab' (2) + '…' (1) = 3 <= 4, no lone surrogate
+    assert.equal(clamped, 'ab…')
+    assert.ok(clamped.length <= 4)
+    assert.equal(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(clamped), false)
+    const exactEmoji = clampDisplayText('🚀🔥🎉', 5) // '🚀' (2) + '🔥' (2) + '…' (1) = 5
+    assert.equal(exactEmoji, '🚀🔥…')
+    assert.equal(exactEmoji.length, 5)
+  })
 })
 
 describe('mapping lines & settings normalization', () => {

@@ -11,7 +11,16 @@ import type {
 export const STATUS_BAR_TEXT_MAX = 64
 export const STATUS_BAR_TOOLTIP_MAX = 256
 
-const WEEKDAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'] as const
+const WEEKDAYS = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'] as const
+const ENGLISH_WEEKDAY_TO_ZH: Record<string, string> = {
+  Sun: '周日',
+  Mon: '周一',
+  Tue: '周二',
+  Wed: '周三',
+  Thu: '周四',
+  Fri: '周五',
+  Sat: '周六'
+}
 const FIXED_OFFSET_RE =
   /^(?:UTC|GMT)?([+-])(\d{1,2})(?::?(\d{2}))?$/i
 const MIN_UTC_OFFSET_MINUTES = -14 * 60
@@ -187,8 +196,35 @@ export interface FormattedClockParts {
   timeText: string
   dateText: string
   tzLabel: string
+  fullTzLabel: string
+  shortRegionTzLabel: string
   offsetMinutes: number
   offsetLabel: string
+}
+
+function buildDisplayTimezoneLabels(
+  ianaTimeZone: string | null,
+  tzAbbr: string | null,
+  offsetLabel: string
+): { fullTzLabel: string; shortRegionTzLabel: string } {
+  if (ianaTimeZone && isValidIanaTimeZone(ianaTimeZone)) {
+    const cleanZone = sanitizeDisplayText(ianaTimeZone)
+    if (cleanZone === offsetLabel) {
+      return { fullTzLabel: offsetLabel, shortRegionTzLabel: offsetLabel }
+    }
+    const fullTzLabel = `${cleanZone} (${offsetLabel})`
+    const slashIdx = cleanZone.lastIndexOf('/')
+    const shortRegion = slashIdx >= 0 ? cleanZone.slice(slashIdx + 1).trim() : cleanZone
+    const shortRegionTzLabel =
+      shortRegion && shortRegion !== cleanZone ? `${shortRegion} (${offsetLabel})` : fullTzLabel
+    return { fullTzLabel, shortRegionTzLabel }
+  }
+  const cleanAbbr = tzAbbr ? sanitizeDisplayText(tzAbbr) : ''
+  if (cleanAbbr && cleanAbbr !== offsetLabel) {
+    const label = `${cleanAbbr} (${offsetLabel})`
+    return { fullTzLabel: label, shortRegionTzLabel: label }
+  }
+  return { fullTzLabel: offsetLabel, shortRegionTzLabel: offsetLabel }
 }
 
 function formatFromFixedOffset(
@@ -221,10 +257,17 @@ function formatFromFixedOffset(
 
   const offsetLabel = formatUtcOffset(offsetMinutes)
   const tzLabel = explicitAbbr ? sanitizeDisplayText(explicitAbbr) : offsetLabel
+  const { fullTzLabel, shortRegionTzLabel } = buildDisplayTimezoneLabels(
+    null,
+    explicitAbbr,
+    offsetLabel
+  )
   return {
     timeText,
     dateText: `${year}-${month}-${day} ${weekday}`.trim(),
     tzLabel: tzLabel || offsetLabel,
+    fullTzLabel,
+    shortRegionTzLabel,
     offsetMinutes,
     offsetLabel
   }
@@ -282,15 +325,23 @@ export function formatClockParts(
         dMap[part.type] = part.value
       }
     }
-    const dateText = `${dMap.year ?? ''}-${dMap.month ?? ''}-${dMap.day ?? ''} ${dMap.weekday ?? ''}`.trim()
+    const zhWeekday = dMap.weekday ? ENGLISH_WEEKDAY_TO_ZH[dMap.weekday] ?? dMap.weekday : ''
+    const dateText = `${dMap.year ?? ''}-${dMap.month ?? ''}-${dMap.day ?? ''} ${zhWeekday}`.trim()
     const offsetMinutes = computeOffsetMinutesForIana(remoteEpochMs, snapshot.ianaTimeZone)
     const offsetLabel = formatUtcOffset(offsetMinutes)
     const tzLabel = tMap.timeZoneName ? normalizeIntlTzAbbr(tMap.timeZoneName) : offsetLabel
+    const { fullTzLabel, shortRegionTzLabel } = buildDisplayTimezoneLabels(
+      snapshot.ianaTimeZone,
+      tzLabel,
+      offsetLabel
+    )
 
     return {
       timeText,
       dateText,
       tzLabel: tzLabel || offsetLabel,
+      fullTzLabel,
+      shortRegionTzLabel,
       offsetMinutes,
       offsetLabel
     }
@@ -331,55 +382,79 @@ export function formatAge(ageMs: number): string {
 
 function buildStatusBarText(
   hostLabel: string,
+  dateText: string,
   timeText: string,
-  tzLabel: string,
+  fullTzLabel: string,
+  shortRegionTzLabel: string,
+  offsetLabel: string,
   showHostLabel: boolean,
   showTimezone: boolean
 ): string {
   const cleanHost = sanitizeDisplayText(hostLabel)
+  const cleanDate = sanitizeDisplayText(dateText)
   const cleanTime = sanitizeDisplayText(timeText)
-  const cleanTz = sanitizeDisplayText(tzLabel)
+  const cleanFullTz = sanitizeDisplayText(fullTzLabel)
+  const cleanShortTz = sanitizeDisplayText(shortRegionTzLabel)
+  const cleanOffset = sanitizeDisplayText(offsetLabel)
 
-  const compose = (h: string, tz: string): string => {
+  const compose = (h: string, d: string, tz: string): string => {
     const parts: string[] = []
     if (h) parts.push(h)
+    if (d) parts.push(d)
     parts.push(cleanTime)
     if (tz) parts.push(tz)
     return parts.join(' ')
   }
 
   const hostPart = showHostLabel ? cleanHost : ''
-  const tzPart = showTimezone ? cleanTz : ''
-  const full = compose(hostPart, tzPart)
-  if (full.length <= STATUS_BAR_TEXT_MAX) {
-    return full
-  }
+  const tzFull = showTimezone ? cleanFullTz : ''
+  const tzShort = showTimezone ? cleanShortTz : ''
+  const tzOffset = showTimezone ? cleanOffset : ''
 
-  // First shrink the host label so time + timezone stay fully visible.
-  if (hostPart) {
-    const fixedTailLen = compose('', tzPart).length + 1 // + space separator
-    const hostBudget = STATUS_BAR_TEXT_MAX - fixedTailLen
+  const tryWithShrunkHost = (d: string, tz: string): string | null => {
+    const full = compose(hostPart, d, tz)
+    if (full.length <= STATUS_BAR_TEXT_MAX) {
+      return full
+    }
+    if (!hostPart) {
+      return null
+    }
+    const tailLen = compose('', d, tz).length + 1
+    const hostBudget = STATUS_BAR_TEXT_MAX - tailLen
     if (hostBudget >= 4) {
-      const shortenedHost = clampDisplayText(hostPart, hostBudget)
-      const candidate = compose(shortenedHost, tzPart)
+      const candidate = compose(clampDisplayText(hostPart, hostBudget), d, tz)
       if (candidate.length <= STATUS_BAR_TEXT_MAX) {
         return candidate
       }
     }
+    return null
   }
 
-  // Next drop timezone if still tight.
-  if (hostPart) {
-    const fixedTailLen = cleanTime.length + 1
-    const hostBudget = STATUS_BAR_TEXT_MAX - fixedTailLen
-    if (hostBudget >= 4) {
-      return compose(clampDisplayText(hostPart, hostBudget), '')
+  // 1-2: Full region+offset TZ, shrinking host label first if needed.
+  const fullAttempt = tryWithShrunkHost(cleanDate, tzFull)
+  if (fullAttempt !== null) {
+    return fullAttempt
+  }
+
+  // 3: Shorten multi-segment IANA region to its last segment (e.g. Buenos_Aires (UTC-3)).
+  if (tzShort && tzShort !== tzFull) {
+    const shortAttempt = tryWithShrunkHost(cleanDate, tzShort)
+    if (shortAttempt !== null) {
+      return shortAttempt
     }
   }
 
-  const timeAndTz = compose('', tzPart)
-  if (timeAndTz.length <= STATUS_BAR_TEXT_MAX) {
-    return timeAndTz
+  // 4-6: Drop host before dropping date/weekday/time/timezone, then simplify TZ cleanly.
+  const fallbacks = [
+    compose('', cleanDate, tzFull),
+    compose('', cleanDate, tzShort),
+    compose('', cleanDate, tzOffset),
+    compose('', cleanDate, '')
+  ]
+  for (const candidate of fallbacks) {
+    if (candidate && candidate.length <= STATUS_BAR_TEXT_MAX) {
+      return candidate
+    }
   }
 
   return clampDisplayText(cleanTime, STATUS_BAR_TEXT_MAX)
@@ -416,8 +491,11 @@ export function formatClockStatusBarPatch(input: FormatClockPatchInput): StatusB
 
   const text = buildStatusBarText(
     host.displayLabel,
+    formatted.dateText,
     formatted.timeText,
-    formatted.tzLabel,
+    formatted.fullTzLabel,
+    formatted.shortRegionTzLabel,
+    formatted.offsetLabel,
     settings.showHostLabel,
     settings.showTimezone
   )
@@ -456,7 +534,7 @@ export function formatClockStatusBarPatch(input: FormatClockPatchInput): StatusB
   }
   segments.push('click to refresh')
 
-  const isWarning = Boolean(staleWarning) || (cached && host.kind !== 'local')
+  const isWarning = Boolean(staleWarning)
   return {
     text,
     icon: isWarning ? 'warning' : 'globe',
@@ -495,7 +573,7 @@ export function formatErrorStatusBarPatch(
   }
 
   const label = settings.showHostLabel ? sanitizeDisplayText(host.displayLabel) : ''
-  const text = buildStatusBarText(label, '--:--', '', settings.showHostLabel, false)
+  const text = buildStatusBarText(label, '', '--:--', '', '', '', settings.showHostLabel, false)
   const tooltipPrefix = `${host.displayLabel}: ${message}`
   return {
     text,

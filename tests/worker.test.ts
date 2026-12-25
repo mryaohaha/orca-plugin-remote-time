@@ -132,7 +132,7 @@ describe('worker lifecycle with mountWorker', () => {
     })
     await waitTicks()
     assert.equal(h.lastStatusUpdate()?.id, STATUS_BAR_ITEM_ID)
-    assert.equal(h.lastStatusUpdate()?.text, 'prod-eu 23:35 UTC+1')
+    assert.equal(h.lastStatusUpdate()?.text, 'prod-eu 2026-01-15 周四 23:35 Europe/Berlin (UTC+1)')
     assert.equal(h.lastStatusUpdate()?.tone, 'accent')
     assert.equal(worker.refusals.length, 0)
 
@@ -175,7 +175,7 @@ describe('worker lifecycle with mountWorker', () => {
     await waitTicks()
 
     const last = h.lastStatusUpdate()
-    assert.equal(last?.text, 'prod-eu 23:35 UTC+1')
+    assert.equal(last?.text, 'prod-eu 2026-01-15 周四 23:35 Europe/Berlin (UTC+1)')
     assert.equal(last?.tone, 'warning')
     assert.equal(last?.icon, 'warning')
     assert.match(String(last?.tooltip), /Connection refused/)
@@ -228,7 +228,7 @@ describe('worker lifecycle with mountWorker', () => {
     await waitTicks()
 
     assert.ok(abortedHosts.includes('ssh:ssh-1735000000-eu1111'))
-    assert.equal(h.lastStatusUpdate()?.text, 'prod-jp 07:35 UTC+9')
+    assert.equal(h.lastStatusUpdate()?.text, 'prod-jp 2026-01-16 周五 07:35 Asia/Tokyo (UTC+9)')
 
     // Late resolution from EU must be completely ignored.
     resolveEu?.({
@@ -245,7 +245,7 @@ describe('worker lifecycle with mountWorker', () => {
     })
     await waitTicks()
 
-    assert.equal(h.lastStatusUpdate()?.text, 'prod-jp 07:35 UTC+9')
+    assert.equal(h.lastStatusUpdate()?.text, 'prod-jp 2026-01-16 周五 07:35 Asia/Tokyo (UTC+9)')
     assert.equal(worker.refusals.length, 0)
     await worker.deactivate()
   })
@@ -315,7 +315,7 @@ describe('worker lifecycle with mountWorker', () => {
     await capturedOrca!.settings.set('hostSshMap', 'runtime:unmapped-env=ubuntu@paired.example.com')
     await waitTicks()
     assert.equal(probeCount, 2)
-    assert.equal(h.lastStatusUpdate()?.text, 'paired-node 14:35 PST')
+    assert.equal(h.lastStatusUpdate()?.text, 'paired-node 2026-01-15 周四 14:35 America/Los_Angeles (UTC-8)')
     assert.equal(h.lastStatusUpdate()?.tone, 'accent')
     assert.ok(seenHosts[1]?.includes('ubuntu@paired.example.com'))
 
@@ -323,12 +323,12 @@ describe('worker lifecycle with mountWorker', () => {
     await capturedOrca!.settings.set('hourFormat', '12h')
     await waitTicks()
     assert.equal(probeCount, 2)
-    assert.equal(h.lastStatusUpdate()?.text, 'paired-node 2:35 PM PST')
+    assert.equal(h.lastStatusUpdate()?.text, 'paired-node 2026-01-15 周四 2:35 PM America/Los_Angeles (UTC-8)')
 
     // Set hostTimezones override live -> switches immediately to Tokyo time.
     await capturedOrca!.settings.set('hostTimezones', 'paired-node=Asia/Tokyo')
     await waitTicks()
-    assert.equal(h.lastStatusUpdate()?.text, 'paired-node 7:35 AM UTC+9')
+    assert.equal(h.lastStatusUpdate()?.text, 'paired-node 2026-01-16 周五 7:35 AM Asia/Tokyo (UTC+9)')
     assert.match(String(h.lastStatusUpdate()?.tooltip), /manual override/)
 
     // Refresh command re-runs resolution and probe/override path cleanly.
@@ -381,7 +381,7 @@ describe('worker lifecycle with mountWorker', () => {
     h.setNow(Date.UTC(2026, 0, 15, 22, 36, 0))
     await waitTicks(60)
     assert.equal(h.host.callsOf('statusBar.update').length, 2)
-    assert.equal(h.lastStatusUpdate()?.text, 'prod-eu 23:36 UTC+1')
+    assert.equal(h.lastStatusUpdate()?.text, 'prod-eu 2026-01-15 周四 23:36 Europe/Berlin (UTC+1)')
 
     await worker.deactivate()
     const countAfterDeactivate = h.host.callsOf('statusBar.update').length
@@ -426,7 +426,7 @@ describe('worker lifecycle with mountWorker', () => {
     )
     await waitTicks()
     assert.equal(probeCount, 1)
-    assert.equal(h.lastStatusUpdate()?.text, 'paired-node 07:35 UTC+9')
+    assert.equal(h.lastStatusUpdate()?.text, 'paired-node 2026-01-16 周五 07:35 Asia/Tokyo (UTC+9)')
     assert.equal(h.lastStatusUpdate()?.tone, 'accent')
     assert.match(String(h.lastStatusUpdate()?.tooltip), /paired terminal/)
     assert.ok(worker.logs.some((line) => line.includes('transport=terminal')))
@@ -518,7 +518,7 @@ describe('worker lifecycle with mountWorker', () => {
       }
     })
     await waitTicks()
-    assert.equal(h.lastStatusUpdate()?.text, 'prod-eu 23:35 UTC+1')
+    assert.equal(h.lastStatusUpdate()?.text, 'prod-eu 2026-01-15 周四 23:35 Europe/Berlin (UTC+1)')
     assert.equal(h.lastStatusUpdate()?.tone, 'accent')
     assert.equal(worker.refusals.length, 0)
     await worker.deactivate()
@@ -611,7 +611,7 @@ describe('worker lifecycle with mountWorker', () => {
     })
     await waitTicks()
     assert.deepEqual(probedHosts, ['ssh:ssh-1735000000-eu1111'])
-    assert.equal(h.lastStatusUpdate()?.text, 'paired-node 07:35 UTC+9')
+    assert.equal(h.lastStatusUpdate()?.text, 'paired-node 2026-01-16 周五 07:35 Asia/Tokyo (UTC+9)')
     assert.equal(h.lastStatusUpdate()?.tone, 'accent')
     assert.equal(worker.refusals.length, 0)
     await worker.deactivate()

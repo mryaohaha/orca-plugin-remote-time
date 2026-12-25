@@ -1,7 +1,9 @@
 # Remote Server Time (`remote-time`)
 
-在 Orca 桌面端右侧状态栏实时显示当前活跃工作区所属远程服务器的时间与时区（支持开箱即用的 `ssh:` 与配对 `runtime:` 服务器探测）。
-Shows the current time and timezone of the remote server hosting the active Orca workspace in the desktop status bar, with zero-config support for both `ssh:` and paired `runtime:` hosts.
+在 Orca 桌面端右侧状态栏直接显示当前活跃工作区所属远程服务器的完整日期、中文周几、时间与地区时区，默认格式：
+`GCP 2026-12-25 周五 02:38 America/New_York (UTC-5)`
+
+Shows the active remote server's date, Chinese weekday, time, and IANA region/offset directly in the desktop status bar (e.g. `GCP 2026-12-25 周五 02:38 America/New_York (UTC-5)`), with zero-config support for both `ssh:` and paired `runtime:` hosts.
 
 ## 功能 / Features
 

@@ -99,7 +99,44 @@ describe('time & timezone parsing', () => {
 })
 
 describe('status bar formatting & bounds', () => {
-  const fixedNowMs = Date.UTC(2026, 0, 15, 22, 35, 9) // Jan 15 2026 22:35:09 UTC
+  const fixedNowMs = Date.UTC(2026, 0, 15, 22, 35, 9) // Thu Jan 15 2026 22:35:09 UTC
+
+  test('formats full GCP example with Chinese weekday, 24h time, and IANA region (UTC offset)', () => {
+    const gcpNowMs = Date.UTC(2026, 11, 25, 7, 38, 0) // Fri Dec 25 2026 02:38 EST (UTC-5)
+    const gcpSnapshot: ClockSnapshot = {
+      hostId: 'runtime:gcp',
+      ianaTimeZone: 'America/New_York',
+      utcOffsetMinutes: -300,
+      tzAbbr: 'EST',
+      clockOffsetMs: 0,
+      syncedAtMs: gcpNowMs,
+      source: 'terminal'
+    }
+    const patch = formatClockStatusBarPatch({
+      host: { ...remoteHost, kind: 'runtime', displayLabel: 'GCP' },
+      snapshot: gcpSnapshot,
+      nowMs: gcpNowMs,
+      settings: DEFAULT_SETTINGS
+    })
+    assert.equal(patch.text, 'GCP 2026-12-25 周五 02:38 America/New_York (UTC-5)')
+    assert.ok(patch.text.length <= STATUS_BAR_TEXT_MAX)
+    assert.equal(patch.icon, 'globe')
+    assert.equal(patch.tone, 'accent')
+
+    const shSnapshot: ClockSnapshot = {
+      ...gcpSnapshot,
+      ianaTimeZone: 'Asia/Shanghai',
+      utcOffsetMinutes: 480,
+      tzAbbr: 'CST'
+    }
+    const shPatch = formatClockStatusBarPatch({
+      host: { ...remoteHost, displayLabel: 'SH' },
+      snapshot: shSnapshot,
+      nowMs: gcpNowMs,
+      settings: { ...DEFAULT_SETTINGS, showSeconds: true }
+    })
+    assert.equal(shPatch.text, 'SH 2026-12-25 周五 15:38:00 Asia/Shanghai (UTC+8)')
+  })
 
   test('formats 24h and 12h with automatic DST for IANA zones', () => {
     const laSnapshot: ClockSnapshot = {
@@ -117,7 +154,7 @@ describe('status bar formatting & bounds', () => {
       nowMs: fixedNowMs,
       settings: { ...DEFAULT_SETTINGS, hourFormat: '24h', showSeconds: false }
     })
-    assert.equal(patch24.text, 'la 14:35 PST')
+    assert.equal(patch24.text, 'la 2026-01-15 周四 14:35 America/Los_Angeles (UTC-8)')
     assert.equal(patch24.tone, 'accent')
     assert.equal(patch24.icon, 'globe')
     assert.equal(patch24.visible, true)
@@ -128,17 +165,17 @@ describe('status bar formatting & bounds', () => {
       nowMs: fixedNowMs,
       settings: { ...DEFAULT_SETTINGS, hourFormat: '12h', showSeconds: true }
     })
-    assert.equal(patch12Sec.text, 'la 2:35:09 PM PST')
+    assert.equal(patch12Sec.text, 'la 2026-01-15 周四 2:35:09 PM America/Los_Angeles (UTC-8)')
 
-    // Summer instant automatically flips to PDT (UTC-7 -> 15:35).
-    const summerNowMs = Date.UTC(2026, 6, 15, 22, 35, 9)
+    // Summer instant automatically flips to UTC-7 (15:35).
+    const summerNowMs = Date.UTC(2026, 6, 15, 22, 35, 9) // Wed Jul 15 2026
     const patchSummer = formatClockStatusBarPatch({
       host: { ...remoteHost, displayLabel: 'la' },
       snapshot: laSnapshot,
       nowMs: summerNowMs,
       settings: { ...DEFAULT_SETTINGS, hourFormat: '24h', showSeconds: false }
     })
-    assert.equal(patchSummer.text, 'la 15:35 PDT')
+    assert.equal(patchSummer.text, 'la 2026-07-15 周三 15:35 America/Los_Angeles (UTC-7)')
   })
 
   test('formats fixed offset fallback and applies remote clockOffsetMs', () => {
@@ -157,9 +194,51 @@ describe('status bar formatting & bounds', () => {
       nowMs: fixedNowMs,
       settings: { ...DEFAULT_SETTINGS, showSeconds: true }
     })
-    // 22:35:09 UTC + 2m + 8h = 06:37:09
-    assert.equal(patch.text, 'sg 06:37:09 UTC+8')
+    // 2026-01-15 22:35:09 UTC + 2m + 8h = 2026-01-16 Fri 06:37:09
+    assert.equal(patch.text, 'sg 2026-01-16 周五 06:37:09 UTC+8')
     assert.match(patch.tooltip, /skew \+120s/)
+
+    const withAbbr = formatClockStatusBarPatch({
+      host: { ...remoteHost, displayLabel: 'in' },
+      snapshot: { ...snapshot, utcOffsetMinutes: 330, tzAbbr: 'IST' },
+      nowMs: fixedNowMs,
+      settings: DEFAULT_SETTINGS
+    })
+    assert.equal(withAbbr.text, 'in 2026-01-16 周五 04:07 IST (UTC+5:30)')
+  })
+
+  test('healthy cached snapshot keeps globe/accent icon, while staleWarning shows warning', () => {
+    const snapshot: ClockSnapshot = {
+      hostId: 'ssh:la',
+      ianaTimeZone: 'America/New_York',
+      utcOffsetMinutes: -300,
+      tzAbbr: 'EST',
+      clockOffsetMs: 0,
+      syncedAtMs: fixedNowMs,
+      source: 'ssh'
+    }
+    const healthyCached = formatClockStatusBarPatch({
+      host: { ...remoteHost, displayLabel: 'GCP' },
+      snapshot,
+      nowMs: fixedNowMs,
+      settings: DEFAULT_SETTINGS,
+      cached: true
+    })
+    assert.equal(healthyCached.icon, 'globe')
+    assert.equal(healthyCached.tone, 'accent')
+    assert.match(healthyCached.tooltip, /source: cached/)
+
+    const failedRefresh = formatClockStatusBarPatch({
+      host: { ...remoteHost, displayLabel: 'GCP' },
+      snapshot,
+      nowMs: fixedNowMs,
+      settings: DEFAULT_SETTINGS,
+      cached: true,
+      staleWarning: 'SSH timed out'
+    })
+    assert.equal(failedRefresh.icon, 'warning')
+    assert.equal(failedRefresh.tone, 'warning')
+    assert.match(failedRefresh.tooltip, /SSH timed out/)
   })
 
   test('respects showHostLabel, showTimezone, and hideOnLocal settings', () => {
@@ -180,6 +259,14 @@ describe('status bar formatting & bounds', () => {
     })
     assert.equal(hidden.visible, false)
 
+    const noHost = formatClockStatusBarPatch({
+      host: localHost,
+      snapshot,
+      nowMs: fixedNowMs,
+      settings: { ...DEFAULT_SETTINGS, showHostLabel: false, showTimezone: true }
+    })
+    assert.equal(noHost.text, '2026-01-15 周四 22:35 UTC')
+
     const minimal = formatClockStatusBarPatch({
       host: localHost,
       snapshot,
@@ -190,18 +277,18 @@ describe('status bar formatting & bounds', () => {
         showTimezone: false
       }
     })
-    assert.equal(minimal.text, '22:35')
+    assert.equal(minimal.text, '2026-01-15 周四 22:35')
     assert.equal(minimal.tone, 'neutral')
     assert.equal(minimal.visible, true)
   })
 
-  test('clamps text <= 64 and tooltip <= 256 while preserving the time', () => {
+  test('clamps long host and long IANA region <= 64 while preserving date, weekday, time, and TZ', () => {
     const veryLongLabel = 'super-long-production-kubernetes-worker-hostname-'.repeat(3)
     const snapshot: ClockSnapshot = {
       hostId: `ssh:${veryLongLabel}`,
-      ianaTimeZone: 'America/Los_Angeles',
-      utcOffsetMinutes: -480,
-      tzAbbr: 'PST',
+      ianaTimeZone: 'America/Argentina/Buenos_Aires',
+      utcOffsetMinutes: -180,
+      tzAbbr: 'ART',
       clockOffsetMs: 0,
       syncedAtMs: fixedNowMs,
       source: 'ssh'
@@ -210,14 +297,24 @@ describe('status bar formatting & bounds', () => {
       host: { ...remoteHost, displayLabel: veryLongLabel },
       snapshot,
       nowMs: fixedNowMs,
-      settings: { ...DEFAULT_SETTINGS, showSeconds: true },
+      settings: { ...DEFAULT_SETTINGS, hourFormat: '12h', showSeconds: true },
       staleWarning: 'refresh failed: '.repeat(20)
     })
     assert.ok(patch.text.length <= STATUS_BAR_TEXT_MAX, `text length ${patch.text.length}`)
     assert.ok(patch.tooltip.length <= STATUS_BAR_TOOLTIP_MAX, `tooltip length ${patch.tooltip.length}`)
-    assert.match(patch.text, /14:35:09 PST$/)
+    assert.match(patch.text, /2026-01-15 周四 7:35:09 PM Buenos_Aires \(UTC-3\)$/)
     assert.equal(patch.tone, 'warning')
     assert.equal(patch.icon, 'warning')
+
+    // Shorter 24h time leaves budget to shrink host and retain the full multi-segment IANA region.
+    const patch24 = formatClockStatusBarPatch({
+      host: { ...remoteHost, displayLabel: veryLongLabel },
+      snapshot,
+      nowMs: fixedNowMs,
+      settings: DEFAULT_SETTINGS
+    })
+    assert.ok(patch24.text.length <= STATUS_BAR_TEXT_MAX)
+    assert.match(patch24.text, /2026-01-15 周四 19:35 America\/Argentina\/Buenos_Aires \(UTC-3\)$/)
 
     const errPatch = formatErrorStatusBarPatch(
       { ...remoteHost, displayLabel: veryLongLabel },

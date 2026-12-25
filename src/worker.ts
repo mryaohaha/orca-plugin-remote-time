@@ -36,6 +36,12 @@ import type {
 
 const MAX_CACHED_SNAPSHOTS = 64
 const MIN_TERMINAL_RESYNC_MINUTES = 360
+export const FAILURE_COOLDOWN_MS = 60_000
+
+function getContextIdentityKey(context: WorkspaceContext): string | null {
+  if (!context) return null
+  return context.workspaceId ?? context.displayName ?? ''
+}
 
 export interface WorkerDeps {
   nowMs?: () => number
@@ -162,6 +168,8 @@ export function createRemoteTimeController(deps?: WorkerDeps): RemoteTimeControl
   let resyncTimer: ReturnType<typeof setInterval> | null = null
   let resyncIntervalMinutesLoaded = DEFAULT_SETTINGS.resyncIntervalMinutes
   const cachedSnapshots = new Map<string, ClockSnapshot>()
+  const failedAtByHostId = new Map<string, number>()
+  const lastErrorByHostId = new Map<string, { kind: 'unconfigured' | 'error'; message: string }>()
   const disposables: Disposable[] = []
 
   function log(message: string): void {
@@ -409,18 +417,45 @@ export function createRemoteTimeController(deps?: WorkerDeps): RemoteTimeControl
     const cached = cachedSnapshots.get(resolved.hostId) ?? null
     const existingForAge =
       !hostChanged && activeSnapshot && !activeSnapshotIsCached ? activeSnapshot : cached
+    const hostHasError = !hostChanged && Boolean(activeError)
 
     // Avoid re-probing remote hosts on unrelated workspace.changed events (e.g. terminal rename),
     // and avoid flashing paired terminal probes when a fresh (<6h) cached terminal snapshot exists.
+    // Ignore any previous host's activeError when switching to a host with a fresh cache.
     if (
       !options.forceProbe &&
       existingForAge &&
-      !activeError &&
+      !hostHasError &&
       now() - existingForAge.syncedAtMs < getEffectiveResyncIntervalMs(settings, existingForAge) &&
       (!hostChanged || existingForAge.source === 'terminal')
     ) {
       activeSnapshot = existingForAge
       activeSnapshotIsCached = false
+      activeError = null
+      renderCurrent()
+      return
+    }
+
+    // Per-host cooldown prevents repeated automatic probe storms after failures.
+    const lastFailedAt = failedAtByHostId.get(resolved.hostId)
+    if (
+      !options.forceProbe &&
+      lastFailedAt !== undefined &&
+      now() - lastFailedAt < FAILURE_COOLDOWN_MS
+    ) {
+      const rememberedErr = lastErrorByHostId.get(resolved.hostId) ?? {
+        kind: 'error' as const,
+        message: 'Recent probe failed (cooling down)'
+      }
+      if (cached) {
+        activeSnapshot = cached
+        activeSnapshotIsCached = true
+        activeError = rememberedErr
+      } else {
+        activeSnapshot = null
+        activeSnapshotIsCached = false
+        activeError = rememberedErr
+      }
       renderCurrent()
       return
     }
@@ -438,18 +473,27 @@ export function createRemoteTimeController(deps?: WorkerDeps): RemoteTimeControl
       renderCurrent()
     }
 
-    const result = await probeHost({
-      host: resolved,
-      settings,
-      signal: controller.signal,
-      nowMs: now,
-      runSsh,
-      runCliJson
-    })
+    let result: ProbeResult
+    try {
+      result = await probeHost({
+        host: resolved,
+        settings,
+        signal: controller.signal,
+        nowMs: now,
+        runSsh,
+        runCliJson
+      })
+    } finally {
+      if (currentAbort === controller) {
+        currentAbort = null
+      }
+    }
 
     if (isStale()) return
 
     if (result.ok) {
+      failedAtByHostId.delete(resolved.hostId)
+      lastErrorByHostId.delete(resolved.hostId)
       activeSnapshot = result.snapshot
       activeSnapshotIsCached = false
       activeError = null
@@ -477,6 +521,15 @@ export function createRemoteTimeController(deps?: WorkerDeps): RemoteTimeControl
       `probe failed hostKind=${resolved.kind} hostId=${resolved.hostId} reason=${result.reason}`
     )
 
+    const errState = {
+      kind: (result.reason === 'unconfigured' ? 'unconfigured' : 'error') as
+        | 'unconfigured'
+        | 'error',
+      message: result.message
+    }
+    failedAtByHostId.set(resolved.hostId, now())
+    lastErrorByHostId.set(resolved.hostId, errState)
+
     if (cached) {
       activeSnapshot = cached
       activeSnapshotIsCached = true
@@ -484,10 +537,7 @@ export function createRemoteTimeController(deps?: WorkerDeps): RemoteTimeControl
     } else {
       activeSnapshot = null
       activeSnapshotIsCached = false
-      activeError = {
-        kind: result.reason === 'unconfigured' ? 'unconfigured' : 'error',
-        message: result.message
-      }
+      activeError = errState
     }
     renderCurrent()
   }
@@ -555,6 +605,8 @@ export function createRemoteTimeController(deps?: WorkerDeps): RemoteTimeControl
       lastLoggedHostId = null
       hasReceivedContextEvent = false
       cachedSnapshots.clear()
+      failedAtByHostId.clear()
+      lastErrorByHostId.clear()
 
       const [loadedSettings] = await Promise.all([loadSettings(), hydrateStorage()])
       if (disposed) return
@@ -563,6 +615,18 @@ export function createRemoteTimeController(deps?: WorkerDeps): RemoteTimeControl
       disposables.push(
         orca.events.on('workspace.changed', (payload) => {
           hasReceivedContextEvent = true
+          // Terminal open/close/rename fires workspace.changed for the SAME active workspace;
+          // ignore it so creating our own probe terminal never aborts or re-triggers itself.
+          const nextKey = getContextIdentityKey(payload.context)
+          const prevKey = getContextIdentityKey(lastContext)
+          if (
+            nextKey !== null &&
+            prevKey === nextKey &&
+            (currentAbort !== null || activeHost !== null)
+          ) {
+            lastContext = payload.context
+            return
+          }
           void refreshForContext(payload.context, { forceProbe: false, forceCatalog: false })
         }),
         orca.settings.onDidChange(() => {
@@ -614,6 +678,8 @@ export function createRemoteTimeController(deps?: WorkerDeps): RemoteTimeControl
         }
       }
       orcaApi = null
+      failedAtByHostId.clear()
+      lastErrorByHostId.clear()
     }
   }
 }

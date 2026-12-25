@@ -3,6 +3,7 @@ import {
   REMOTE_PROBE_COMMAND,
   REMOTE_PROBE_MARKER_BEGIN,
   REMOTE_PROBE_MARKER_END,
+  WINDOWS_PROBE_COMMAND,
   buildSshArgs,
   parseRemoteProbeOutput,
   probeHostClock,
@@ -10,7 +11,8 @@ import {
   resolveSshTarget,
   selectWorktreeSelector,
   validateSshPort,
-  validateSshTarget
+  validateSshTarget,
+  validateTerminalHandle
 } from '../src/probe.ts'
 import { DEFAULT_SETTINGS } from '../src/types.ts'
 import type { ResolvedHost } from '../src/types.ts'
@@ -272,6 +274,18 @@ describe('layered probeHostClock & resolveSshTarget', () => {
 })
 
 describe('paired terminal probe lifecycle (Layer 4)', () => {
+  test('keeps REMOTE_PROBE_COMMAND under 512 bytes and validates terminal handles', () => {
+    assert.ok(
+      Buffer.byteLength(REMOTE_PROBE_COMMAND, 'utf8') < 512,
+      `command bytes: ${Buffer.byteLength(REMOTE_PROBE_COMMAND, 'utf8')}`
+    )
+    assert.equal(validateTerminalHandle('term_42'), 'term_42')
+    assert.equal(validateTerminalHandle('-rf'), null)
+    assert.equal(validateTerminalHandle('--help'), null)
+    assert.equal(validateTerminalHandle('bad handle'), null)
+    assert.equal(validateTerminalHandle(''), null)
+  })
+
   test('selectWorktreeSelector formats identity, folder, raw id, and fallback safely', () => {
     assert.equal(selectWorktreeSelector('identity:abc'), 'identity:abc')
     assert.equal(selectWorktreeSelector('folder:f1'), 'folder:f1')
@@ -280,10 +294,11 @@ describe('paired terminal probe lifecycle (Layer 4)', () => {
     assert.equal(selectWorktreeSelector(undefined), 'active')
   })
 
-  test('runs create -> wait -> read -> close --tab and retries active on selector_not_found', async () => {
+  test('polls terminal read until ORCA_RT_END (no ; exit), retries active on selector_not_found, and closes --tab', async () => {
     const calls: string[][] = []
     const now = Date.UTC(2026, 0, 15, 12, 0, 0)
     let createAttempt = 0
+    let readAttempt = 0
     const res = await probePairedTerminalClock({
       host: {
         kind: 'runtime',
@@ -296,6 +311,7 @@ describe('paired terminal probe lifecycle (Layer 4)', () => {
       },
       timeoutMs: 8000,
       nowMs: () => now,
+      sleepMs: async () => {},
       runCliJson: async (args) => {
         calls.push(args)
         if (args[1] === 'create') {
@@ -305,10 +321,11 @@ describe('paired terminal probe lifecycle (Layer 4)', () => {
           }
           return { ok: true, result: { terminal: { handle: 'term_42' } } }
         }
-        if (args[1] === 'wait') {
-          return { ok: true }
-        }
         if (args[1] === 'read') {
+          readAttempt += 1
+          if (readAttempt === 1) {
+            return { ok: true, result: { terminal: { tail: [] } } }
+          }
           return {
             ok: true,
             result: {
@@ -338,7 +355,10 @@ describe('paired terminal probe lifecycle (Layer 4)', () => {
     assert.equal(calls.length, 5)
     assert.equal(calls[0][5], 'id:repo-1::/srv/app')
     assert.equal(calls[1][5], 'active')
-    assert.equal(calls[2][1], 'wait')
+    // Must NEVER append `; exit` (would kill PTY before output is read).
+    const cmdIdx = calls[1].indexOf('--command')
+    assert.equal(calls[1][cmdIdx + 1], REMOTE_PROBE_COMMAND)
+    assert.equal(calls[2][1], 'read')
     assert.equal(calls[3][1], 'read')
     assert.deepEqual(calls[4], [
       'terminal',
@@ -350,6 +370,82 @@ describe('paired terminal probe lifecycle (Layer 4)', () => {
       '--tab',
       '--json'
     ])
+  })
+
+  test('rejects unsafe terminal handle starting with - without calling read/close', async () => {
+    const calls: string[][] = []
+    const res = await probePairedTerminalClock({
+      host: {
+        kind: 'runtime',
+        hostId: 'runtime:env-bad',
+        hostSlug: 'env-bad',
+        displayLabel: 'env-bad',
+        matchKeys: ['runtime:env-bad'],
+        envSelector: 'env-bad'
+      },
+      timeoutMs: 8000,
+      nowMs: () => Date.UTC(2026, 0, 15, 12, 0, 0),
+      runCliJson: async (args) => {
+        calls.push(args)
+        return { ok: true, result: { terminal: { handle: '-oProxyCommand=id' } } }
+      }
+    })
+    assert.equal(res.ok, false)
+    if (!res.ok) {
+      assert.equal(res.reason, 'terminal_failed')
+    }
+    assert.equal(calls.length, 1)
+  })
+
+  test('falls back without --shell on win32 when host refuses --shell flag', async () => {
+    const calls: string[][] = []
+    const now = Date.UTC(2026, 0, 15, 12, 0, 0)
+    const res = await probePairedTerminalClock({
+      host: {
+        kind: 'runtime',
+        hostId: 'runtime:env-win',
+        hostSlug: 'env-win',
+        displayLabel: 'win-box',
+        matchKeys: ['runtime:env-win'],
+        envSelector: 'env-win',
+        envPlatform: 'win32'
+      },
+      timeoutMs: 8000,
+      nowMs: () => now,
+      sleepMs: async () => {},
+      runCliJson: async (args) => {
+        calls.push(args)
+        if (args[1] === 'create') {
+          if (args.includes('--shell')) {
+            throw new Error('unsupported --shell on older host')
+          }
+          return { ok: true, result: { terminal: { handle: 'term_win' } } }
+        }
+        if (args[1] === 'read') {
+          return {
+            ok: true,
+            result: {
+              terminal: {
+                tail: [
+                  REMOTE_PROBE_MARKER_BEGIN,
+                  `EPOCH=${now}`,
+                  'MS=1',
+                  'OFFSET=-0800',
+                  'ABBR=UTC-8',
+                  'SYS_TZ=Pacific Standard Time',
+                  REMOTE_PROBE_MARKER_END
+                ]
+              }
+            }
+          }
+        }
+        return { ok: true }
+      }
+    })
+    assert.equal(res.ok, true)
+    assert.ok(calls[0].includes('--shell'))
+    assert.equal(calls[1].includes('--shell'), false)
+    assert.equal(calls[1][calls[1].indexOf('--command') + 1], WINDOWS_PROBE_COMMAND)
   })
 
   test('always calls close --tab even when read throws or signal aborts', async () => {
@@ -367,19 +463,17 @@ describe('paired terminal probe lifecycle (Layer 4)', () => {
       timeoutMs: 8000,
       signal: controller.signal,
       nowMs: () => Date.UTC(2026, 0, 15, 12, 0, 0),
+      sleepMs: async () => {},
       runCliJson: async (args, opts) => {
         calls.push({ args, aborted: Boolean(opts?.signal?.aborted) })
         if (args[1] === 'create') {
           return { ok: true, result: { terminal: { handle: 'term_99' } } }
         }
-        if (args[1] === 'wait') {
+        if (args[1] === 'read') {
           controller.abort()
           const abortErr = new Error('aborted')
           abortErr.name = 'AbortError'
           throw abortErr
-        }
-        if (args[1] === 'read') {
-          throw new Error('should not read after abort')
         }
         return { ok: true }
       }

@@ -11,14 +11,14 @@ import type {
 export const REMOTE_PROBE_MARKER_BEGIN = 'ORCA_RT_BEGIN'
 export const REMOTE_PROBE_MARKER_END = 'ORCA_RT_END'
 
-// Single-line POSIX probe command with zero nested single quotes and split markers so PTY
-// command echo never matches ORCA_RT_BEGIN/ORCA_RT_END. Emits ENV_TZ and SYS_TZ separately so
-// a bogus $TZ cannot mask a valid system IANA timezone.
+// Single-line POSIX probe command (<512 bytes so Orca skips staging a /tmp launcher script),
+// zero nested single quotes, split markers so PTY echo never matches ORCA_RT_BEGIN/END, and
+// separate ENV_TZ / SYS_TZ so a bogus $TZ cannot mask a valid system IANA timezone.
 export const REMOTE_PROBE_COMMAND =
-  'sh -c \'e=$(date +%s%3N 2>/dev/null); m=1; case "$e" in ""|*[!0-9]*) e="$(date +%s)000"; m=0 ;; esac; z=$(date +%z 2>/dev/null || true); Z=$(date +%Z 2>/dev/null || true); env_tz=""; if [ -n "${TZ:-}" ]; then c="${TZ#:}"; case "$c" in /*) ;; *) env_tz="$c" ;; esac; fi; sys_tz=""; if [ -L /etc/localtime ]; then l=$(readlink /etc/localtime 2>/dev/null || true); case "$l" in */zoneinfo/*) sys_tz="${l#*/zoneinfo/}" ;; esac; fi; if [ -z "$sys_tz" ] && [ -f /etc/timezone ]; then sys_tz=$(head -n 1 /etc/timezone 2>/dev/null || true); fi; if [ -z "$sys_tz" ] && command -v timedatectl >/dev/null 2>&1; then sys_tz=$(timedatectl show -p Timezone --value 2>/dev/null || true); fi; printf "%s%s\\n" "ORCA_RT" "_BEGIN"; printf "EPOCH=%s\\nMS=%s\\nOFFSET=%s\\nABBR=%s\\nENV_TZ=%s\\nSYS_TZ=%s\\n" "$e" "$m" "$z" "$Z" "$env_tz" "$sys_tz"; printf "%s%s\\n" "ORCA_RT" "_END"\''
+  'sh -c \'e=$(date +%s%3N 2>/dev/null);m=1;case "$e" in ""|*[!0-9]*)e=$(date +%s)000;m=0;;esac;l=$(readlink /etc/localtime 2>/dev/null);case "$l" in */zoneinfo/*)s=${l#*/zoneinfo/};;*)s=$(head -n 1 /etc/timezone 2>/dev/null||timedatectl show -p Timezone --value 2>/dev/null);;esac;printf "%s%s\\nEPOCH=%s\\nMS=%s\\nOFFSET=%s\\nABBR=%s\\nENV_TZ=%s\\nSYS_TZ=%s\\n%s%s\\n" ORCA_RT _BEGIN "$e" "$m" "$(date +%z)" "$(date +%Z)" "${TZ#:}" "$s" ORCA_RT _END\''
 
 export const WINDOWS_PROBE_COMMAND =
-  'powershell -NoProfile -NonInteractive -Command "$n=[DateTimeOffset]::Now; $o=$n.Offset; $s=if($o -lt [TimeSpan]::Zero){\x27-\x27}else{\x27+\x27}; $a=$o.Duration(); $z=\x27{0}{1:00}{2:00}\x27 -f $s,[math]::Floor($a.TotalHours),$a.Minutes; Write-Output (\x27ORCA_RT\x27+\x27_BEGIN\x27); Write-Output (\x27EPOCH=\x27+$n.ToUnixTimeMilliseconds()); Write-Output \x27MS=1\x27; Write-Output (\x27OFFSET=\x27+$z); Write-Output (\x27ABBR=\x27+$z); Write-Output (\x27SYS_TZ=\x27+[TimeZoneInfo]::Local.Id); Write-Output (\x27ORCA_RT\x27+\x27_END\x27)"'
+  'powershell -NoProfile -NonInteractive -Command "$n=[DateTimeOffset]::Now; $o=$n.Offset; $s=if($o -lt [TimeSpan]::Zero){\x27-\x27}else{\x27+\x27}; $a=$o.Duration(); $h=[int][math]::Floor($a.TotalHours); $z=\x27{0}{1:00}{2:00}\x27 -f $s,$h,$a.Minutes; $ab=if($o -eq [TimeSpan]::Zero){\x27UTC\x27}elseif($a.Minutes -eq 0){\x27UTC\x27+$s+$h}else{\x27UTC\x27+$s+$h+\x27:\x27+$a.Minutes.ToString(\x2700\x27)}; Write-Output (\x27ORCA_RT\x27+\x27_BEGIN\x27); Write-Output (\x27EPOCH=\x27+$n.ToUnixTimeMilliseconds()); Write-Output \x27MS=1\x27; Write-Output (\x27OFFSET=\x27+$z); Write-Output (\x27ABBR=\x27+$ab); Write-Output (\x27SYS_TZ=\x27+[TimeZoneInfo]::Local.Id); Write-Output (\x27ORCA_RT\x27+\x27_END\x27)"'
 
 // Strict SSH destination allowlist: optional user@ prefix plus hostname/alias or bracketed IPv6.
 const SSH_TARGET_RE =
@@ -29,7 +29,9 @@ const SSH_TARGET_MAX_LENGTH = 255
 const SSH_MAX_BUFFER_BYTES = 16 * 1024
 const MIN_VALID_EPOCH_MS = Date.UTC(2000, 0, 1)
 const MAX_VALID_EPOCH_MS = Date.UTC(2100, 0, 1)
-const TERMINAL_CLOSE_TIMEOUT_MS = 3_000
+const TERMINAL_POLL_INTERVAL_MS = 250
+const TERMINAL_SCREEN_FALLBACK_MS = 1_500
+const TERMINAL_CLOSE_TIMEOUT_MS = 4_000
 
 const ANSI_OSC_RE = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g
 const ANSI_CSI_RE = /\x1b\[[0-?]*[ -/]*[@-~]/g
@@ -67,6 +69,18 @@ export function validateSshPort(port: number | null | undefined): number | null 
     throw new Error(`Refusing invalid SSH port: ${String(port)}`)
   }
   return port
+}
+
+export function validateTerminalHandle(handle: unknown): string | null {
+  if (typeof handle !== 'string') return null
+  const trimmed = handle.trim()
+  if (!trimmed || trimmed.length > 256 || trimmed.startsWith('-')) {
+    return null
+  }
+  if (/[\s\x00-\x1f\x7f]/.test(trimmed)) {
+    return null
+  }
+  return trimmed
 }
 
 export function buildSshArgs(
@@ -387,14 +401,50 @@ export const defaultSshRunner: SshRunner = (args, options) =>
     )
   })
 
-function isSelectorNotFoundError(err: unknown): boolean {
+function errorText(err: unknown): string {
   const text = err instanceof Error ? err.message : String(err)
   const stderr =
     err && typeof err === 'object' && 'stderr' in err ? String((err as { stderr?: unknown }).stderr ?? '') : ''
   const stdout =
     err && typeof err === 'object' && 'stdout' in err ? String((err as { stdout?: unknown }).stdout ?? '') : ''
-  const combined = `${text} ${stderr} ${stdout}`.toLowerCase()
+  return `${text} ${stderr} ${stdout}`.toLowerCase()
+}
+
+function isSelectorNotFoundError(err: unknown): boolean {
+  const combined = errorText(err)
   return combined.includes('selector_not_found') || combined.includes('worktree not found')
+}
+
+function isShellFlagRefusedError(err: unknown): boolean {
+  const combined = errorText(err)
+  return combined.includes('--shell') || combined.includes('shell') && combined.includes('unsupported')
+}
+
+function extractTailText(readResp: unknown): string {
+  const tail = (readResp as { result?: { terminal?: { tail?: unknown } } } | null)?.result
+    ?.terminal?.tail
+  if (!Array.isArray(tail)) {
+    return ''
+  }
+  return tail.filter((line): line is string => typeof line === 'string').join('\n')
+}
+
+function defaultSleep(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    if (signal?.aborted) {
+      resolve()
+      return
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    const onAbort = () => {
+      clearTimeout(timer)
+      resolve()
+    }
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
 }
 
 export async function probePairedTerminalClock(options: {
@@ -403,8 +453,13 @@ export async function probePairedTerminalClock(options: {
   signal?: AbortSignal
   nowMs: () => number
   runCliJson: CliJsonRunner
+  pollIntervalMs?: number
+  sleepMs?: (ms: number, signal?: AbortSignal) => Promise<void>
 }): Promise<ProbeResult> {
   const { host, timeoutMs, signal, nowMs, runCliJson } = options
+  const pollIntervalMs = options.pollIntervalMs ?? TERMINAL_POLL_INTERVAL_MS
+  const sleep = options.sleepMs ?? defaultSleep
+
   const envSelector = validateEnvSelector(host.envSelector ?? host.hostSlug)
   if (!envSelector) {
     return {
@@ -414,131 +469,170 @@ export async function probePairedTerminalClock(options: {
     }
   }
 
-  const probeCommand =
-    host.envPlatform === 'win32'
-      ? `${WINDOWS_PROBE_COMMAND}; exit`
-      : `${REMOTE_PROBE_COMMAND}; exit`
+  // Do NOT append `; exit` — exiting immediately kills the PTY before output can be read.
+  const isWindows = host.envPlatform === 'win32'
+  const probeCommand = isWindows ? WINDOWS_PROBE_COMMAND : REMOTE_PROBE_COMMAND
   const wtSelector = selectWorktreeSelector(host.workspaceId)
-  const createArgs = (selector: string): string[] => [
-    'terminal',
-    'create',
-    '--environment',
-    envSelector,
-    '--worktree',
-    selector,
-    '--title',
-    'Remote Time Sync',
-    '--command',
-    probeCommand,
-    '--json'
-  ]
+  const createArgs = (selector: string, includeShell: boolean): string[] => {
+    const args = [
+      'terminal',
+      'create',
+      '--environment',
+      envSelector,
+      '--worktree',
+      selector,
+      '--title',
+      'Remote Time Sync'
+    ]
+    if (includeShell) {
+      args.push('--shell', 'powershell.exe')
+    }
+    args.push('--command', probeCommand, '--json')
+    return args
+  }
 
-  const startedAtMs = nowMs()
   let createResp: unknown
+  let activeWt = wtSelector
+  let useWinShell = isWindows
   try {
-    createResp = await runCliJson(createArgs(wtSelector), { signal, timeoutMs })
+    createResp = await runCliJson(createArgs(activeWt, useWinShell), { signal, timeoutMs })
   } catch (err) {
     if (signal?.aborted || (err instanceof Error && err.name === 'AbortError')) {
       return { ok: false, reason: 'aborted', message: 'Probe aborted.' }
     }
-    if (wtSelector !== 'active' && isSelectorNotFoundError(err)) {
-      try {
-        createResp = await runCliJson(createArgs('active'), { signal, timeoutMs })
-      } catch (retryErr) {
-        if (signal?.aborted || (retryErr instanceof Error && retryErr.name === 'AbortError')) {
-          return { ok: false, reason: 'aborted', message: 'Probe aborted.' }
-        }
-        return {
-          ok: false,
-          reason: 'terminal_failed',
-          message: `Paired terminal probe failed to start: ${retryErr instanceof Error ? retryErr.message : String(retryErr)}`
-        }
-      }
-    } else {
+    let retried = false
+    if (useWinShell && isShellFlagRefusedError(err)) {
+      useWinShell = false
+      retried = true
+    } else if (activeWt !== 'active' && isSelectorNotFoundError(err)) {
+      activeWt = 'active'
+      retried = true
+    }
+    if (!retried) {
       return {
         ok: false,
         reason: 'terminal_failed',
         message: `Paired terminal probe failed to start: ${err instanceof Error ? err.message : String(err)}`
       }
     }
+    try {
+      createResp = await runCliJson(createArgs(activeWt, useWinShell), { signal, timeoutMs })
+    } catch (retryErr) {
+      if (signal?.aborted || (retryErr instanceof Error && retryErr.name === 'AbortError')) {
+        return { ok: false, reason: 'aborted', message: 'Probe aborted.' }
+      }
+      return {
+        ok: false,
+        reason: 'terminal_failed',
+        message: `Paired terminal probe failed to start: ${retryErr instanceof Error ? retryErr.message : String(retryErr)}`
+      }
+    }
   }
 
+  const createFinishedAtMs = nowMs()
   const terminalObj = (createResp as { result?: { terminal?: { handle?: unknown } } } | null)
     ?.result?.terminal
-  const handle = typeof terminalObj?.handle === 'string' ? terminalObj.handle.trim() : ''
+  const handle = validateTerminalHandle(terminalObj?.handle)
   if (!handle) {
     return {
       ok: false,
       reason: 'terminal_failed',
-      message: 'Paired terminal probe did not return a terminal handle.'
+      message: 'Paired terminal probe returned an invalid or empty terminal handle.'
     }
   }
 
   try {
-    if (signal?.aborted) {
-      return { ok: false, reason: 'aborted', message: 'Probe aborted.' }
-    }
-    const waitMs = Math.max(2_000, Math.min(30_000, timeoutMs))
-    try {
-      await runCliJson(
+    const deadline = createFinishedAtMs + Math.max(2_000, Math.min(30_000, timeoutMs))
+    let usedScreenFallback = false
+    let capturedOutput = ''
+
+    while (!signal?.aborted) {
+      const readResp = await runCliJson(
         [
           'terminal',
-          'wait',
+          'read',
           '--environment',
           envSelector,
           '--terminal',
           handle,
-          '--for',
-          'exit',
-          '--timeout-ms',
-          String(waitMs),
+          '--limit',
+          '80',
           '--json'
         ],
-        { signal, timeoutMs: waitMs + 2_000 }
+        { signal, timeoutMs: 5_000 }
       )
-    } catch {
       if (signal?.aborted) {
         return { ok: false, reason: 'aborted', message: 'Probe aborted.' }
       }
-      // Continue to read once in case the probe printed its markers before wait timed out.
+      const streamText = extractTailText(readResp)
+      if (streamText.includes(REMOTE_PROBE_MARKER_END)) {
+        capturedOutput = streamText
+        break
+      }
+
+      if (
+        !usedScreenFallback &&
+        !streamText.trim() &&
+        nowMs() - createFinishedAtMs >= TERMINAL_SCREEN_FALLBACK_MS
+      ) {
+        usedScreenFallback = true
+        try {
+          const screenResp = await runCliJson(
+            [
+              'terminal',
+              'read',
+              '--environment',
+              envSelector,
+              '--terminal',
+              handle,
+              '--screen',
+              '--limit',
+              '80',
+              '--json'
+            ],
+            { signal, timeoutMs: 5_000 }
+          )
+          const screenText = extractTailText(screenResp)
+          if (screenText.includes(REMOTE_PROBE_MARKER_END)) {
+            capturedOutput = screenText
+            break
+          }
+        } catch {
+          if (signal?.aborted) {
+            return { ok: false, reason: 'aborted', message: 'Probe aborted.' }
+          }
+          // Ignore incompatible_runtime or unsupported --screen errors and continue stream polling.
+        }
+      }
+
+      if (nowMs() >= deadline) {
+        return {
+          ok: false,
+          reason: 'timeout',
+          message: 'Paired terminal probe timed out waiting for remote clock output.'
+        }
+      }
+      await sleep(pollIntervalMs, signal)
     }
 
     if (signal?.aborted) {
       return { ok: false, reason: 'aborted', message: 'Probe aborted.' }
     }
-
-    const readResp = await runCliJson(
-      [
-        'terminal',
-        'read',
-        '--environment',
-        envSelector,
-        '--terminal',
-        handle,
-        '--limit',
-        '80',
-        '--json'
-      ],
-      { signal, timeoutMs: 5_000 }
-    )
-    const finishedAtMs = nowMs()
-    if (signal?.aborted) {
-      return { ok: false, reason: 'aborted', message: 'Probe aborted.' }
-    }
-
-    const tail = (readResp as { result?: { terminal?: { tail?: unknown } } } | null)?.result
-      ?.terminal?.tail
-    const output = Array.isArray(tail)
-      ? tail.filter((line): line is string => typeof line === 'string').join('\n')
-      : ''
-    if (!output.trim()) {
+    const readFinishedAtMs = nowMs()
+    if (!capturedOutput.trim()) {
       return {
         ok: false,
         reason: 'parse_error',
         message: 'Paired terminal probe returned empty output.'
       }
     }
-    return parseRemoteProbeOutput(output, host.hostId, startedAtMs, finishedAtMs, 'terminal')
+    return parseRemoteProbeOutput(
+      capturedOutput,
+      host.hostId,
+      createFinishedAtMs,
+      readFinishedAtMs,
+      'terminal'
+    )
   } catch (err) {
     if (signal?.aborted || (err instanceof Error && err.name === 'AbortError')) {
       return { ok: false, reason: 'aborted', message: 'Probe aborted.' }

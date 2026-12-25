@@ -463,4 +463,157 @@ describe('worker lifecycle with mountWorker', () => {
     assert.equal(worker.refusals.length, 0)
     await worker.deactivate()
   })
+
+  test('ignores same-workspace terminal churn during in-flight probe (no self-abort loop)', async () => {
+    const startNow = Date.UTC(2026, 0, 15, 22, 35, 0)
+    let probeCalls = 0
+    let aborted = false
+    let releaseProbe: ((v: ProbeResult) => void) | null = null
+
+    const h = makeHarness({
+      nowMs: startNow,
+      context: { workspaceId: 'ws-eu', branch: 'main', displayName: 'eu-ws', terminals: [] },
+      probeHost: async ({ host, signal }) => {
+        probeCalls += 1
+        signal?.addEventListener('abort', () => {
+          aborted = true
+        })
+        return await new Promise<ProbeResult>((resolve) => {
+          releaseProbe = resolve
+          void host
+        })
+      }
+    })
+
+    const worker = await mountWorker(
+      { default: (orca) => h.controller.activate(orca), deactivate: () => h.controller.deactivate() },
+      { host: h.host }
+    )
+    await waitTicks()
+    assert.equal(probeCalls, 1)
+
+    // Probe terminal opening fires workspace.changed for the SAME workspace with a new terminal.
+    await worker.emit('workspace.changed', {
+      context: {
+        workspaceId: 'ws-eu',
+        branch: 'main',
+        displayName: 'eu-ws',
+        terminals: [{ id: 'term-probe-1', title: 'Remote Time Sync' }]
+      }
+    })
+    await waitTicks()
+    assert.equal(aborted, false)
+    assert.equal(probeCalls, 1)
+
+    releaseProbe?.({
+      ok: true,
+      snapshot: {
+        hostId: 'ssh:ssh-1735000000-eu1111',
+        ianaTimeZone: 'Europe/Berlin',
+        utcOffsetMinutes: 60,
+        tzAbbr: 'CET',
+        clockOffsetMs: 0,
+        syncedAtMs: startNow,
+        source: 'ssh'
+      }
+    })
+    await waitTicks()
+    assert.equal(h.lastStatusUpdate()?.text, 'prod-eu 23:35 UTC+1')
+    assert.equal(h.lastStatusUpdate()?.tone, 'accent')
+    assert.equal(worker.refusals.length, 0)
+    await worker.deactivate()
+  })
+
+  test('applies 60s failure cooldown for auto-probes while manual refresh bypasses it', async () => {
+    const startNow = Date.UTC(2026, 0, 15, 22, 35, 0)
+    let probeCalls = 0
+    const h = makeHarness({
+      nowMs: startNow,
+      context: { workspaceId: 'ws-eu', branch: 'main', displayName: 'eu-ws', terminals: [] },
+      probeHost: async () => {
+        probeCalls += 1
+        return {
+          ok: false,
+          reason: 'terminal_failed',
+          message: 'temporary failure'
+        }
+      }
+    })
+
+    const worker = await mountWorker(
+      { default: (orca) => h.controller.activate(orca), deactivate: () => h.controller.deactivate() },
+      { host: h.host }
+    )
+    await waitTicks()
+    assert.equal(probeCalls, 1)
+
+    // Switch away to local and back to EU within 60s -> cooldown blocks auto-retry.
+    h.setNow(startNow + 15_000)
+    await worker.emit('workspace.changed', {
+      context: { workspaceId: 'ws-local', branch: 'main', displayName: 'local-ws', terminals: [] }
+    })
+    await waitTicks()
+    await worker.emit('workspace.changed', {
+      context: { workspaceId: 'ws-eu', branch: 'main', displayName: 'eu-ws', terminals: [] }
+    })
+    await waitTicks()
+    assert.equal(probeCalls, 1)
+    assert.equal(h.lastStatusUpdate()?.tone, 'warning')
+
+    // Manual refresh click bypasses cooldown immediately.
+    await worker.command(REFRESH_COMMAND_ID)
+    await waitTicks()
+    assert.equal(probeCalls, 2)
+    assert.equal(worker.refusals.length, 0)
+    await worker.deactivate()
+  })
+
+  test('switching from an errored host to a runtime host with fresh terminal cache skips re-probe', async () => {
+    const startNow = Date.UTC(2026, 0, 15, 22, 35, 0)
+    const probedHosts: string[] = []
+    const h = makeHarness({
+      nowMs: startNow,
+      context: { workspaceId: 'ws-eu', branch: 'main', displayName: 'eu-ws', terminals: [] },
+      storage: {
+        [STORAGE_CACHE_KEY]: {
+          'runtime:unmapped-env': {
+            hostId: 'runtime:unmapped-env',
+            ianaTimeZone: 'Asia/Tokyo',
+            utcOffsetMinutes: 540,
+            tzAbbr: 'JST',
+            clockOffsetMs: 0,
+            syncedAtMs: startNow - 5 * 60_000, // 5m old (< 6h)
+            source: 'terminal'
+          }
+        }
+      },
+      probeHost: async ({ host }) => {
+        probedHosts.push(host.hostId)
+        return {
+          ok: false,
+          reason: 'ssh_failed',
+          message: 'eu down'
+        }
+      }
+    })
+
+    const worker = await mountWorker(
+      { default: (orca) => h.controller.activate(orca), deactivate: () => h.controller.deactivate() },
+      { host: h.host }
+    )
+    await waitTicks()
+    assert.deepEqual(probedHosts, ['ssh:ssh-1735000000-eu1111'])
+    assert.equal(h.lastStatusUpdate()?.tone, 'warning')
+
+    // Switch directly to runtime host with fresh (<6h) cached terminal snapshot.
+    await worker.emit('workspace.changed', {
+      context: { workspaceId: 'ws-rt', branch: 'main', displayName: 'rt-ws', terminals: [] }
+    })
+    await waitTicks()
+    assert.deepEqual(probedHosts, ['ssh:ssh-1735000000-eu1111'])
+    assert.equal(h.lastStatusUpdate()?.text, 'paired-node 07:35 UTC+9')
+    assert.equal(h.lastStatusUpdate()?.tone, 'accent')
+    assert.equal(worker.refusals.length, 0)
+    await worker.deactivate()
+  })
 })

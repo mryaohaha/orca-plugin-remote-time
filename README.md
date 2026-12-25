@@ -10,7 +10,7 @@ Shows the current time and timezone of the remote server hosting the active Orca
   1. `hostTimezones` 手动覆盖（零子进程）；
   2. `local` 工作区直接读取本机时钟；
   3. 非交互 SSH 单次探针（`BatchMode=yes`、`-p <port>`、无 shell 拼接、`--` 分隔、严格目标校验、防回显 `ORCA_RT_BEGIN`/`ORCA_RT_END` 标记、分离 `ENV_TZ` 与 `SYS_TZ` 防止异常 `$TZ` 掩盖系统时区、RTT 中点计算时钟偏移）；
-  4. 无 SSH 的配对 `runtime:` 主机（`allowPairedTerminalProbe: true`）通过 Orca CLI 执行一次性自动关闭终端探针（`create -> wait -> read -> close --tab`，结果缓存至少 6 小时；手动点击状态栏可立即重采）。
+  4. 无 SSH 的配对 `runtime:` 主机（`allowPairedTerminalProbe: true`）通过 Orca CLI 执行一次性自动关闭终端探针（`<512` 字节命令，轮询 `terminal read` 直至 `ORCA_RT_END`，并在 `finally` 中 `close --tab`，结果缓存至少 6 小时且失败冷却 60 秒；手动点击状态栏可立即重采）。
 - **自动夏令时与去重**：优先使用 `Intl.DateTimeFormat` 按 IANA 时区渲染，缺失时回退至固定 UTC 偏移（如 `UTC+8`、`UTC-5:30`）；按 Unicode 码点安全截断（`text <= 64`、`tooltip <= 256`）并对 `statusBar.update` IPC 去重。
 - **跨平台 CLI 发现**：自动探测 macOS（`.app/Contents/Resources/bin/orca`、Homebrew 等）、Linux（shim / `/opt/Orca/resources/bin/orca-ide`，避开 GNOME Python `orca`）与 Windows Orca CLI 路径。
 - **最小权限**：仅声明 `workspace:read`、`settings:own`、`storage:own`（不请求 `terminal:send` / `terminal:read`）。
